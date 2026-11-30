@@ -133,6 +133,18 @@ class VirtualMouse:
         if self._trajectory is not None:
             await self.move(x, y)
 
+    async def move_path(self, target: Point, via: Point | None, duration_ms: int) -> None:
+        def trajectory(start: Point, end: Point) -> Iterable[tuple[Point, float]]:
+            midpoint = via or tuple(round((a + b) / 2) for a, b in zip(start, end))
+            for first, last in ((start, midpoint), (midpoint, end)):
+                for step in range(1, 13):
+                    yield (
+                        round(first[0] + (last[0] - first[0]) * step / 12),
+                        round(first[1] + (last[1] - first[1]) * step / 12),
+                    ), duration_ms / 24_000
+
+        await self.move(*target, trajectory=trajectory)
+
     async def click(self, x: int, y: int) -> None:
         await self.prepare_click(x, y)
         await self._dispatch("mouse.click", self._backend.click, x, y)

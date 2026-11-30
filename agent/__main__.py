@@ -55,6 +55,7 @@ def main(argv: list[str] | None = None, *, api_key: str | None = None) -> int:
     parser.add_argument("--output", type=Path, help="New directory for session evidence")
     parser.add_argument("--headed", action="store_true", help="Show the Chromium window")
     parser.add_argument("--record-input", action="store_true", help="Record live page video, pointer and keyboard input")
+    parser.add_argument("--investigation", type=Path, help="Optional JSON plan for a controlled interaction investigation")
     parser.add_argument("--pointer-mode", choices=get_args(ContinuousPointerMode), default="continuous")
     add_viewport_argument(parser)
     add_touch_motion_arguments(parser)
@@ -67,6 +68,8 @@ def main(argv: list[str] | None = None, *, api_key: str | None = None) -> int:
     run_id = f"{datetime.now(UTC):%Y%m%dT%H%M%S}-{uuid4().hex[:8]}"
     output = args.output or Path("runs", f"agent-{run_id}")
     try:
+        from .evaluator import Investigation
+
         config = AgentConfig(
             target=args.url, task=args.task, persona=args.persona,
             max_steps=args.max_steps, timeout_seconds=args.run_timeout,
@@ -76,6 +79,8 @@ def main(argv: list[str] | None = None, *, api_key: str | None = None) -> int:
             viewport=args.viewport,
             mode=args.mode, device=args.device,
             touch_motion=args.touch_motion, touch_seed=args.touch_seed,
+            investigation=(Investigation.model_validate_json(args.investigation.read_text(encoding="utf-8"))
+                           if args.investigation else None),
         )
         result = asyncio.run(_run(args, config, output, api_key))
     except (BrowserError, OSError, ValueError) as error:

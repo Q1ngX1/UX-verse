@@ -3,7 +3,7 @@ from typing import Annotated, Literal, Protocol
 
 from pydantic import BaseModel, ConfigDict, Field, TypeAdapter
 
-from browser.actions import CenterReading, Click, Hover, KeyText, PointerAction, PressKey, Scroll, Swipe, Tap, Wait
+from browser.actions import CenterReading, Click, Hover, HoverPath, KeyText, PointerAction, PressKey, Scroll, Swipe, Tap, Wait
 from browser.input_devices import Device
 from models.contracts import ModelError as ModelError, ModelUsage as ModelUsage, RetryableModelError as RetryableModelError
 
@@ -31,6 +31,10 @@ class Stop(DecisionBase):
     reading_point: PointerAction | None = None
 
 
+class Investigate(DecisionBase):
+    type: Literal["investigate"]
+
+
 class DesktopAct(Act):
     action: DesktopAction
 
@@ -39,10 +43,10 @@ class MobileAct(Act):
     action: MobileAction
 
 
-Decision = Annotated[Act | Stop, Field(discriminator="type")]
+Decision = Annotated[Act | Stop | Investigate, Field(discriminator="type")]
 DECISION = TypeAdapter(Decision)
 DEVICE_DECISIONS = {
-    "desktop": TypeAdapter(Annotated[DesktopAct | Stop, Field(discriminator="type")]),
+    "desktop": TypeAdapter(Annotated[DesktopAct | Stop | Investigate, Field(discriminator="type")]),
     "mobile": TypeAdapter(Annotated[MobileAct | Stop, Field(discriminator="type")]),
 }
 
@@ -56,7 +60,7 @@ class Observation:
 
 @dataclass(frozen=True)
 class HistoryEntry:
-    action: ExplorerAction
+    action: ExplorerAction | HoverPath
     visual_change: bool
     visual_cycle: bool = False
 
@@ -71,6 +75,8 @@ class DecisionRequest:
     retry_feedback: str | None = None
     mode: Mode = "task"
     device: Device = "desktop"
+    investigation_question: str | None = None
+    investigation_result: str | None = None
 
 
 @dataclass(frozen=True)

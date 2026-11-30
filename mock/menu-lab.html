@@ -1,0 +1,32 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Route menu · Waymark</title>
+<link rel="stylesheet" href="site.css">
+<link rel="stylesheet" href="menu-lab.css">
+<main class="wrap menu-lab">
+  <a href="index.html">Waymark home</a>
+  <h1>Browse routes</h1>
+  <p>Open Forest routes and choose Ridge trails.</p>
+  <nav class="route-menu" aria-label="Route categories">
+    <div class="route-menu-categories">
+      <button type="button" aria-expanded="false" aria-controls="forest">Forest routes</button>
+      <button type="button" aria-expanded="false" aria-controls="coast">Coastal routes</button>
+      <button type="button" aria-expanded="false" aria-controls="city">City routes</button>
+    </div>
+    <div class="route-menu-panel" id="forest" hidden>
+      <a href="routes.html?terrain=Forest">Woodland walks</a>
+      <a href="route.html?id=fern-creek">Creek loops</a>
+      <a href="route.html?id=redwood-ridge">Ridge trails</a>
+    </div>
+    <div class="route-menu-panel" id="coast" hidden>
+      <a href="routes.html?terrain=Coast">Coastal routes</a>
+    </div>
+    <div class="route-menu-panel" id="city" hidden>
+      <a href="routes.html?terrain=City">City routes</a>
+    </div>
+  </nav>
+</main>
+<script type="module" src="menu-lab.js"></script>
+</html>

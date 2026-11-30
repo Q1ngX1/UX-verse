@@ -387,6 +387,24 @@ By default, each run writes to a new directory under `runs/`. Use `--output` to 
 
 Stop decisions and over-budget proposals are recorded as model decisions. Browser execution records correspond to dispatched actions. Initial navigation is a browser action and produces the first screenshot.
 
+## 交互问题调查 / Interaction investigations
+
+在桌面 Explorer 上使用 `--investigation path/to/plan.json` 挂接一个已定义的问题。模型在发现符合该问题的阻塞时可以发出 `investigate` 决策。原任务保留自己的浏览器和操作历史。Evaluator 用新的浏览器会话交替重放基线和对照，只改变一个查询参数或鼠标路径的一个途经点。调查结束后，原任务获得结论并继续决策，调查步骤不占原任务的动作额度。
+
+Attach one defined issue to a desktop Explorer run with `--investigation path/to/plan.json`. The model can issue an `investigate` decision when it observes a matching blocker. The original task keeps its browser and action history. The Evaluator alternates baseline and comparison in fresh browser sessions, changing one query parameter or one pointer waypoint. The task resumes with the result, and investigation actions do not consume the task's action budget.
+
+当 Agent 在实验基线页连续两次回到先前的视图时，运行器也会开启已配置的调查。每次原任务最多开启一次调查，并预留一部分运行时间以便恢复任务。
+
+The runner also starts the configured investigation when two consecutive actions return to earlier views on the baseline page. Each task can open one investigation and reserves part of the runtime to resume.
+
+若路径对照稳定通过，计划可以用 `resume_with_workaround` 显式授权原任务在基线页重放已验证的轨迹。重放计入原任务动作额度。页面已改变或动作额度不足时，Agent 会收到调查结论并继续自行决策。
+
+After a consistently successful waypoint comparison, a plan may explicitly authorize replay on the baseline page with `resume_with_workaround`. Replay consumes the original task's action budget. If the page has changed or too few actions remain, the agent receives the findings and chooses its next action.
+
+每轮以到达计划中定义的目标页面为成功标准。报告记录两组成功次数、未完成的实验和点击前后的截图。启用 `--record-input` 可同时保留输入日志与录像。独立运行示例见 [Waymark 菜单案例](mock/README.md#次级菜单预测锥--submenu-predictive-cone)。
+
+Each trial checks whether it reached the configured destination. The report records success counts, incomplete trials, and screenshots before and after the click. Use `--record-input` to save input logs and video as well. See the [Waymark submenu case](mock/README.md#次级菜单预测锥--submenu-predictive-cone) for a standalone run.
+
 ## 验证 / Verify
 
 Waymark 测试站提供响应式路线目录、详情、收藏、FAQ 和模拟联系表单。可以比较正常版与预置问题版，启动命令和复现表见 [`mock/README.md`](mock/README.md)。
