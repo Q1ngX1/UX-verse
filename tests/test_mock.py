@@ -11,6 +11,7 @@ from playwright.async_api import async_playwright, expect
 from agent.engine import AgentConfig, run_agent
 from agent.evaluator import Investigation, evaluate
 from agent.model import ModelReply
+from browser.reading_layout import VISIBLE_PROSE
 from logs import read_log
 
 SITE = Path(__file__).resolve().parents[1] / "mock"
@@ -45,6 +46,41 @@ class MockSiteTest(unittest.IsolatedAsyncioTestCase):
         await page.get_by_label("Your name").fill("Sample Visitor")
         await page.get_by_label("Email").fill("visitor@example.com")
         await page.get_by_label("Message").fill("Please check the route access notes.")
+
+    async def test_attention_uses_rendered_lines_and_look_without_browser_action(self):
+        url = self.origin + "/attention-lab.html?heading=off"
+        page = await self.browser.new_page(viewport={"width": 1280, "height": 720})
+        await page.goto(url)
+        desktop = await page.evaluate(VISIBLE_PROSE)
+        await page.set_viewport_size({"width": 390, "height": 844})
+        mobile = await page.evaluate(VISIBLE_PROSE)
+        self.assertGreater(len(mobile[0]["lines"]), len(desktop[0]["lines"]))
+        left, top, right, bottom = desktop[0]["box"]
+        requests = []
+
+        class ScriptedVisitor:
+            async def decide(self, request):
+                requests.append(request)
+                if len(requests) <= 2:
+                    return ModelReply(
+                        f'{{"type":"look","reason":"Read the parking rules","point":{{"x":{(left + right) // 2},'
+                        f'"y":{(top + bottom) // 2}}}}}'
+                    )
+                return ModelReply('{"type":"stop","outcome":"completed","reason":"Done","answer":"Read the page."}')
+
+        with TemporaryDirectory() as directory:
+            output = Path(directory) / "agent"
+            result = await run_agent(AgentConfig(target=url, mode="explore", attention="scan"),
+                                     ScriptedVisitor(), output)
+            self.assertEqual((result.status, result.steps), ("completed", 0))
+            self.assertEqual([item.attention_looks for item in requests], [2, 1, 0])
+            events = [event for event in read_log(output / "agent.jsonl") if event.event == "attention_observed"]
+            self.assertEqual(len(events), 3)
+            self.assertTrue(any(region["kind"] == "read" for region in events[-1].regions))
+            for event, request in zip(events, requests):
+                self.assertEqual((output / event.model_view).read_bytes(), request.observation.screenshot_png)
+                self.assertNotEqual((output / event.original).read_bytes(), request.observation.screenshot_png)
+            self.assertIn("模拟注意力", (output / "report.html").read_text(encoding="utf-8"))
 
     async def test_predictive_menu_changes_outcome_for_same_path(self):
         plan = Investigation.model_validate_json((SITE / "menu-prediction.json").read_text(encoding="utf-8"))

@@ -19,6 +19,7 @@ from models.decision import FLAT_DECISIONS, DecisionAdapter
 from models.local import LocalProvider
 from models.responses import ResponsesProvider
 
+from .attention import ATTENTION_MODES
 from .engine import AgentConfig, AgentResult, run_agent
 
 
@@ -34,7 +35,10 @@ async def _run(args: argparse.Namespace, config: AgentConfig, output: Path, api_
                 args.provider, client, api_key=api_key, max_output_tokens=args.max_output_tokens, response_schema=schema,
             )
         model = DecisionAdapter(provider, args.model, flat_output=args.structured_output)
-        return await run_agent(config, model, output, headed=args.headed)
+        return await run_agent(config, model, output, headed=args.headed, model_metadata={
+            "provider": args.provider, "requested_id": args.model, "max_output_tokens": args.max_output_tokens,
+            "structured_output": args.structured_output,
+        })
 
 
 def main(argv: list[str] | None = None, *, api_key: str | None = None) -> int:
@@ -56,6 +60,8 @@ def main(argv: list[str] | None = None, *, api_key: str | None = None) -> int:
     parser.add_argument("--headed", action="store_true", help="Show the Chromium window")
     parser.add_argument("--record-input", action="store_true", help="Record live page video, pointer and keyboard input")
     parser.add_argument("--investigation", type=Path, help="Optional JSON plan for a controlled interaction investigation")
+    parser.add_argument("--attention", choices=("auto", *ATTENTION_MODES), default="auto",
+                        help="Screenshot attention policy (auto: scan for explore, off for task)")
     parser.add_argument("--pointer-mode", choices=get_args(ContinuousPointerMode), default="continuous")
     add_viewport_argument(parser)
     add_touch_motion_arguments(parser)
@@ -67,6 +73,9 @@ def main(argv: list[str] | None = None, *, api_key: str | None = None) -> int:
 
     run_id = f"{datetime.now(UTC):%Y%m%dT%H%M%S}-{uuid4().hex[:8]}"
     output = args.output or Path("runs", f"agent-{run_id}")
+    attention = args.attention
+    if attention == "auto":
+        attention = "scan" if args.mode == "explore" else "off"
     try:
         from .evaluator import Investigation
 
@@ -79,6 +88,7 @@ def main(argv: list[str] | None = None, *, api_key: str | None = None) -> int:
             viewport=args.viewport,
             mode=args.mode, device=args.device,
             touch_motion=args.touch_motion, touch_seed=args.touch_seed,
+            attention=attention,
             investigation=(Investigation.model_validate_json(args.investigation.read_text(encoding="utf-8"))
                            if args.investigation else None),
         )

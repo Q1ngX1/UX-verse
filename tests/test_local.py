@@ -61,6 +61,29 @@ class LocalProviderTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(DECISION.validate_json(reply.decision_json).action.model_dump(), {"type": "click", "x": 640, "y": 360})
         self.assertEqual(reply.usage, ModelUsage(1400, 60))
 
+    async def test_exhausted_attention_constrains_observation_operations_for_that_request(self):
+        allowed = []
+
+        def handle(request):
+            payload = json.loads(request.content)
+            allowed.append(payload["response_format"]["json_schema"]["schema"]["properties"]["operation"]["enum"])
+            value = {"operation": "completed", "reason": "Read the visible source.",
+                     "x": 0, "y": 0, "dx": 0, "dy": 0, "ms": 0, "text": "Blue permit."}
+            return httpx.Response(200, json={"choices": [{"finish_reason": "stop",
+                                                         "message": {"content": json.dumps(value)}}]})
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as client:
+            adapter = DecisionAdapter(LocalProvider(client, response_schema=FlatDecision.model_json_schema()),
+                                      "local", flat_output=True)
+            for budget in (0, 2):
+                reply = await adapter.decide(DecisionRequest(
+                    "Find the parking rule.", None, Observation(b"PNG", 1280, 720), (), 4, attention_looks=budget,
+                ))
+                self.assertEqual(DECISION.validate_json(reply.decision_json).answer, "Blue permit.")
+        self.assertNotIn("look", allowed[0])
+        self.assertNotIn("center_reading", allowed[0])
+        self.assertIn("look", allowed[1])
+
     async def test_local_endpoint_requires_loopback_and_rejects_native_video(self):
         async with httpx.AsyncClient() as client:
             for url in ("https://example.com/v1", "http://192.168.1.2/v1", "http://user:pass@localhost/v1", "http://localhost/v1?key=x"):

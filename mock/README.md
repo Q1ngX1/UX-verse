@@ -42,6 +42,16 @@ uv run --locked python -m agent.evaluator mock/menu-prediction.json runs/menu-pr
 
 `menu-workaround.json` is a separate comparison. Both arms disable the cone. The comparison arm enters through the top of the submenu before proceeding to **Ridge trails**. Attach it to an Agent run starting on the cone-off page with `--investigation mock/menu-workaround.json`.
 
+## 注意力对照 / Attention comparisons
+
+`attention-lab.html` 提供两个独立变量。`heading=on` 显示正文上方的「Weekend parking limits」，关闭时保留相同版面与正文。`label=generic` 将路线详情入口的可见文案改为「Continue」，两个版本都指向相同的路线。
+
+`attention-lab.html` has two independent factors. `heading=on` shows “Weekend parking limits” above the prose, keeping the layout and paragraph unchanged when the heading is off. `label=generic` changes the route-details link label to “Continue”; both variants lead to the same route.
+
+用 benchmark 的 `--group attention` 运行这两组对照。停车案例核对答案是否提到周末中午后需要蓝色许可，入口案例核对是否到达 Fern Creek Loop 详情并读出里程。
+
+The `--group attention` benchmark runs both comparisons. Parking trials check whether the answer identifies the blue permit requirement after noon, and link trials check whether the Explorer reaches the Fern Creek Loop details and reads the distance.
+
 ## 可测试流程 / Test journeys
 
 | 任务 / Task | 正常版预期 / Baseline expectation |

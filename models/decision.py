@@ -18,7 +18,7 @@ class FlatDecision(BaseModel):
     reason: str = Field(min_length=1, max_length=500)
     operation: Literal[
         "click", "hover", "scroll", "scroll_down", "scroll_up", "center_reading", "type", "key",
-        "wait", "completed", "gave_up", "investigate",
+        "wait", "completed", "gave_up", "investigate", "look",
     ]
     x: int = Field(ge=0, le=1000)
     y: int = Field(ge=0, le=1000)
@@ -31,6 +31,8 @@ class FlatDecision(BaseModel):
         point = {"x": round(self.x * (width - 1) / 1000), "y": round(self.y * (height - 1) / 1000)}
         if self.operation == "investigate":
             return json.dumps({"type": "investigate", "reason": self.reason})
+        if self.operation == "look":
+            return json.dumps({"type": "look", "reason": self.reason, "point": point})
         if self.operation in {"completed", "gave_up"}:
             decision = {"type": "stop", "outcome": self.operation, "reason": self.reason}
             if self.operation == "completed" and self.text.strip():
@@ -57,7 +59,7 @@ class FlatDecision(BaseModel):
 
 
 class MobileFlatDecision(FlatDecision):
-    operation: Literal["tap", "swipe", "center_reading", "type", "wait", "completed", "gave_up"]
+    operation: Literal["tap", "swipe", "center_reading", "type", "wait", "completed", "gave_up", "look"]
     dx: int = Field(ge=0, le=1000)
     dy: int = Field(ge=0, le=1000)
 
@@ -213,7 +215,8 @@ class DecisionAdapter:
             instructions = _OBSERVE + _MOBILE_TASK + _TOUCH
         else:
             instructions = _INSTRUCTIONS
-        instructions += _READING_POSITION
+        if request.attention_looks is None:
+            instructions += _READING_POSITION
         if request.investigation_question is not None:
             prompt["investigation_question"] = request.investigation_question
             instructions += (
@@ -225,15 +228,53 @@ class DecisionAdapter:
         if request.investigation_result is not None:
             prompt["investigation_result"] = request.investigation_result
             instructions += "Use investigation_result to continue the original task or report the remaining blocker. "
+        if request.attention_looks is not None:
+            prompt["looks_remaining"] = request.attention_looks
+            instructions += (
+                "The image shows a coarse overview with sharp pixels only where you have inspected. "
+                "Ground factual claims in legible pixels. If you can now read the requested facts, report them with completed. "
+                "For this focused view, read legible text in place. Use scroll or swipe for content clipped "
+                "by the actual viewport edge. Moving the page does not sharpen a blurred area. "
+            )
+            if request.attention_looks:
+                instructions += (
+                    "If important details remain blurred, use look at their center. Look inspects without interacting. "
+                    "For flat output use operation look, with normalized x and y. "
+                )
+            else:
+                instructions += "No more looks are available for this view. Answer from legible evidence or operate a visible control. "
+            if request.mode == "explore":
+                instructions += (
+                    "When summarizing the page, describe concrete cues that made it easy or difficult to understand "
+                    "or operate, and separate impressions from results you verified by interacting. "
+                )
+        else:
+            instructions += "Use look only when looks_remaining is present and positive. "
         if self.flat_output:
-            instructions += (_MOBILE_FLAT if mobile else _FLAT) + _FLAT_READING_POINT
+            instructions += _MOBILE_FLAT if mobile else _FLAT
+            if request.attention_looks is None:
+                instructions += _FLAT_READING_POINT
         else:
             schema = DEVICE_DECISIONS[request.device].json_schema()
             instructions += _NESTED + json.dumps(schema, separators=(",", ":"))
+        if request.attention_looks is not None:
+            instructions = (
+                "When the brief requests a fact and the current legible evidence answers it, finish and provide that fact. "
+                "Use a click or tap only to activate a visible link, button, or other control. "
+                "Reading plain text requires no browser action. "
+            ) + instructions
+        schema_options = {}
+        if self.flat_output and request.attention_looks == 0:
+            schema = FLAT_DECISIONS[request.device].model_json_schema()
+            operations = schema["properties"]["operation"]["enum"]
+            operations.remove("look")
+            operations.remove("center_reading")
+            schema_options["response_schema"] = schema
         result = await self.provider.complete_json(
             self.model_id, instructions=instructions,
             prompt=json.dumps(prompt, ensure_ascii=False),
             media=(ImageInput(observation.screenshot_png),),
+            **schema_options,
         )
         decision_json = result.text
         if self.flat_output:

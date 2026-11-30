@@ -1,4 +1,5 @@
 import asyncio
+import logging
 from collections.abc import Awaitable, Callable
 from dataclasses import asdict, dataclass, replace
 from pathlib import Path
@@ -16,7 +17,10 @@ from browser.touch_motion import TouchMotion
 from browser.viewport import Viewport
 from browser.worker import RUN_TIMEOUT, ActionEffect, BrowserWorker, PageObservation, browser_worker, origin
 from logs import EventSink, RunEvents
+from logs.provenance import capture_environment
+from logs.report import write_report
 
+from .attention import MAX_EXTRA_LOOKS, Attention, AttentionMode
 from .evaluator import Investigation, evaluate
 from .model import (
     DEVICE_DECISIONS,
@@ -26,6 +30,7 @@ from .model import (
     ExplorerModel,
     HistoryEntry,
     Investigate,
+    Look,
     ModelError,
     ModelReply,
     Mode,
@@ -59,6 +64,7 @@ class AgentConfig(BaseModel):
     touch_motion: TouchMotion = "linear"
     touch_seed: int = 0
     investigation: Investigation | None = None
+    attention: AttentionMode = "off"
 
     @model_validator(mode="after")
     def require_task_for_task_mode(self) -> "AgentConfig":
@@ -119,6 +125,7 @@ def _repetition_feedback(decision: Decision, request: DecisionRequest) -> str | 
 def _position_before_answer(decision: Decision, request: DecisionRequest) -> Decision:
     if (not isinstance(decision, Stop) or decision.outcome != "completed" or not decision.answer
             or decision.reading_point is None or request.steps_remaining == 0
+            or request.attention_looks is not None
             or (request.history and isinstance(request.history[-1].action, CenterReading))):
         return decision
     point = decision.reading_point
@@ -158,6 +165,7 @@ class _Run:
         self.record = emit
         self.steps = 0
         self.model_calls = 0
+        self.attention = Attention(config.attention, output) if config.attention != "off" else None
 
     async def decide(
         self, request: DecisionRequest, page: PageObservation, *, decision_id: str, action_id: str,
@@ -202,6 +210,11 @@ class _Run:
                     if isinstance(decision, Investigate):
                         if request.investigation_question is None:
                             raise ValueError("No investigation is currently available.")
+                    elif isinstance(decision, Look):
+                        if not request.attention_looks:
+                            raise ValueError("No additional focused observations are available in this view.")
+                        if decision.point.x >= request.observation.width or decision.point.y >= request.observation.height:
+                            raise ValueError("The focus point must be inside the viewport.")
                     elif isinstance(decision, Act):
                         action = decision.action
                         width, height = request.observation.width, request.observation.height
@@ -233,6 +246,14 @@ class _Run:
                         self.record("action_adjusted", **fields, action_id=action_id,
                                     proposed=decision.model_dump(mode="json"), adjusted=adjustment.model_dump(mode="json"))
                         decision = adjustment
+                    if (isinstance(decision, Act) and isinstance(decision.action, CenterReading)
+                            and request.attention_looks and request.history
+                            and isinstance(request.history[-1].action, CenterReading)):
+                        focus = Look(type="look", point=PointerAction(x=decision.action.x, y=decision.action.y),
+                                     reason="Inspect the visible reading point after positioning the page.")
+                        self.record("action_adjusted", **fields, proposed=decision.model_dump(mode="json"),
+                                    adjusted=focus.model_dump(mode="json"))
+                        decision = focus
                     repeated = _repetition_feedback(decision, request)
                     if repeated:
                         self.record("repeated_action", **fields, decision=decision.model_dump(mode="json"), usage=usage)
@@ -261,21 +282,34 @@ class _Run:
         read_views: set[tuple[str, str]] = set()
         refreshed_after_idle = False
         investigation_result = None
+        look_point = None
+        looks_since_action = 0
         while True:
             observed_at = perf_counter()
             remaining = self.config.max_steps - self.steps
             plan = self.config.investigation
             can_investigate = plan is not None and investigation_result is None and remaining > 0
+            observation = self.observe(page)
+            focus = None
+            looks_remaining = None
+            if self.attention:
+                focus = self.attention.observe(
+                    observation.screenshot_png, url=page["url"], prose=page.get("prose", []), point=look_point,
+                )
+                observation = replace(observation, screenshot_png=focus.png)
+                looks_remaining = min(focus.looks_remaining, MAX_EXTRA_LOOKS - looks_since_action)
+            look_point = None
             request = DecisionRequest(
                 task=self.config.task or "Explore the site's visible navigation and describe what you observed.",
                 persona=self.config.persona,
-                observation=self.observe(page),
+                observation=observation,
                 history=tuple(history),
                 steps_remaining=remaining,
                 mode=self.config.mode,
                 device=self.config.device,
                 investigation_question=plan.question if can_investigate and plan is not None else None,
                 investigation_result=investigation_result,
+                attention_looks=looks_remaining,
             )
             decision_id, action_id = uuid4().hex, uuid4().hex
             if (can_investigate and plan is not None and page["url"] == str(plan.target)
@@ -284,6 +318,13 @@ class _Run:
                 self.record("investigation_triggered", decision_id=decision_id, observation_id=page["observation_id"],
                             trigger="visual_cycle")
             else:
+                if focus is not None:
+                    self.record(
+                        "attention_observed", decision_id=decision_id, observation_id=page["observation_id"],
+                        original=page["screenshot"], heatmap=focus.heatmap, model_view=focus.model_view,
+                        regions=[asdict(region) for region in focus.regions], new_words=focus.words,
+                        looks_remaining=looks_remaining,
+                    )
                 decision = await self.decide(request, page, decision_id=decision_id, action_id=action_id)
             if isinstance(decision, Investigate):
                 reserve = min(self.config.model_timeout_seconds + 2, self.config.timeout_seconds / 3)
@@ -312,6 +353,7 @@ class _Run:
                     self.record("workaround_finished", decision_id=decision_id, observation_id=page["observation_id"],
                                 url=page["url"], url_changed=page["url"] != before_url)
                     investigation_result += " The workaround was attempted on the original page. Inspect the current screenshot."
+                    looks_since_action = 0
                 continue
             if isinstance(decision, Act) and remaining == 0:
                 return "step_limit", "The action budget was exhausted.", None
@@ -319,7 +361,9 @@ class _Run:
             reading = page.get("reading")
             read_words = 0
             adjusting = isinstance(decision, Act) and isinstance(decision.action, CenterReading)
-            if not adjusting and reading is not None and reading["words"] >= READING_THRESHOLD_WORDS:
+            if focus is not None:
+                read_words = focus.words
+            if focus is None and not adjusting and reading is not None and reading["words"] >= READING_THRESHOLD_WORDS:
                 key = (page["url"], reading["key"])
                 if key not in read_views:
                     read_words = reading["words"]
@@ -329,21 +373,23 @@ class _Run:
             # Simulate scanning a portion of the visible prose, with a budget for long pages.
             reading_ms = 0
             if read_words:
-                reading_ms = min(MAX_READING_TIME_MS, round(read_words * 0.30 * 60_000 / randint(210, 260)))
+                fraction = 1 if focus is not None else 0.30
+                reading_ms = min(MAX_READING_TIME_MS, round(read_words * fraction * 60_000 / randint(210, 260)))
             attention_ms = max(target_ms, thought_ms, reading_ms)
             ready_at = observed_at + attention_ms / 1000
             wait_started = perf_counter()
             moved, refreshed = False, None
             if (delay := ready_at - wait_started) > 0:
                 moved, refreshed = await worker.idle(
-                    delay, page=page, decision_id=decision_id, reading=bool(read_words),
-                    wander=bool(read_words) and not refreshed_after_idle,
+                    delay, page=page, decision_id=decision_id, reading=bool(read_words) or focus is not None,
+                    wander=focus is None and bool(read_words) and not refreshed_after_idle,
                 )
             ready = perf_counter()
             added_wait_ms = round((ready - wait_started) * 1000, 1) if wait_started < ready_at else 0
             if attention_ms:
                 self.record("attention_timing", decision_id=decision_id, observation_id=page["observation_id"],
                             activity="reading" if read_words else "thinking", visible_words=read_words,
+                            exposure_basis="focused_words" if focus is not None else "visible_words",
                             target_ms=attention_ms, added_wait_ms=added_wait_ms, idle_mouse_moved=moved)
             if refreshed is not None:
                 self.record("decision_superseded", decision_id=decision_id, observation_id=page["observation_id"],
@@ -353,11 +399,16 @@ class _Run:
                 continue
             if isinstance(decision, Stop):
                 return decision.outcome, decision.reason, decision.answer
+            if isinstance(decision, Look):
+                look_point = (decision.point.x, decision.point.y)
+                looks_since_action += 1
+                continue
             self.record("reaction_timing", action_id=action_id, decision_id=decision_id,
                         observation_id=page["observation_id"], target_ms=target_ms,
                         observation_to_action_ms=round((ready - observed_at) * 1000, 1),
                         added_wait_ms=added_wait_ms)
             self.steps += 1
+            looks_since_action = 0
             page = await worker.execute(
                 decision.action, action_id=action_id, decision_id=decision_id, recover_rejection=True,
             )
@@ -406,18 +457,23 @@ class _Run:
 async def run_agent(
     config: AgentConfig, model: ExplorerModel, output: Path, *, headed: bool = False,
     inspect_final: Callable[[Page], Awaitable[None]] | None = None,
+    model_metadata: dict[str, str | int | bool] | None = None,
 ) -> AgentResult:
     """Run one Explorer in its own browser session and write the decision and browser logs."""
     events = RunEvents()
+    environment = capture_environment(Path(__file__).resolve().parents[1])
+    environment["model"] = {"adapter": type(model).__name__, **(model_metadata or {})}
+    environment["runtime"]["headed"] = headed
     async with browser_worker(
         config.target, output, headed=headed, events=events, inspect_final=inspect_final,
         timeout_seconds=config.timeout_seconds, record_input=config.record_input,
         pointer_mode=config.pointer_mode, human_input=True, viewport=config.viewport, device=config.device,
         touch_motion=config.touch_motion, touch_seed=config.touch_seed,
+        reading_layout=config.attention == "scan",
     ) as worker:
         with events.open_log(output / "agent.jsonl", source="agent") as emit:
             run = _Run(config, model, output, emit)
-            run.record("run_started", config=config.model_dump(mode="json"))
+            run.record("run_started", config=config.model_dump(mode="json"), environment=environment)
             answer = None
             try:
                 async with asyncio.timeout(config.timeout_seconds):
@@ -432,4 +488,8 @@ async def run_agent(
                 status, reason = "browser_error", str(error)
             result = AgentResult(status, reason, run.steps, run.model_calls, answer)
             run.record("run_finished", **asdict(result))
-            return result
+    try:
+        write_report(output)
+    except (OSError, ValueError):
+        logging.getLogger(__name__).warning("Could not generate the report in %s", output, exc_info=True)
+    return result

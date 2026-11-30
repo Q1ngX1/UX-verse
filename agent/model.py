@@ -35,6 +35,11 @@ class Investigate(DecisionBase):
     type: Literal["investigate"]
 
 
+class Look(DecisionBase):
+    type: Literal["look"]
+    point: PointerAction
+
+
 class DesktopAct(Act):
     action: DesktopAction
 
@@ -43,11 +48,11 @@ class MobileAct(Act):
     action: MobileAction
 
 
-Decision = Annotated[Act | Stop | Investigate, Field(discriminator="type")]
+Decision = Annotated[Act | Stop | Investigate | Look, Field(discriminator="type")]
 DECISION = TypeAdapter(Decision)
 DEVICE_DECISIONS = {
-    "desktop": TypeAdapter(Annotated[DesktopAct | Stop | Investigate, Field(discriminator="type")]),
-    "mobile": TypeAdapter(Annotated[MobileAct | Stop, Field(discriminator="type")]),
+    "desktop": TypeAdapter(Annotated[DesktopAct | Stop | Investigate | Look, Field(discriminator="type")]),
+    "mobile": TypeAdapter(Annotated[MobileAct | Stop | Look, Field(discriminator="type")]),
 }
 
 
@@ -77,6 +82,7 @@ class DecisionRequest:
     device: Device = "desktop"
     investigation_question: str | None = None
     investigation_result: str | None = None
+    attention_looks: int | None = None
 
 
 @dataclass(frozen=True)

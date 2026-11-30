@@ -43,6 +43,7 @@ class ResponsesProvider:
 
     async def complete_json(
         self, model_id: str, *, instructions: str, prompt: str, media: tuple[ImageInput | VideoInput, ...],
+        response_schema: dict[str, object] | None = None,
     ) -> Completion:
         model_id = model_id.strip()
         if not model_id:
@@ -60,10 +61,11 @@ class ResponsesProvider:
             payload["store"] = False
         if self._max_output_tokens is not None:
             payload["max_output_tokens"] = self._max_output_tokens
-        if self._response_schema is not None:
+        schema = response_schema if response_schema is not None else self._response_schema
+        if schema is not None:
             payload["text"] = {"format": {
                 "type": "json_schema", "name": "ux_verse_decision", "strict": True,
-                "schema": self._response_schema,
+                "schema": schema,
             }}
             if self._provider == "openrouter":
                 payload["provider"] = {"require_parameters": True}
