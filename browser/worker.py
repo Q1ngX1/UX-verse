@@ -28,6 +28,7 @@ from .input_devices import (
     cursory_trajectory, plan_typing, smooth_trajectory,
 )
 from .recording import HIDE_RECORDING_POINTER, InputRecording
+from .reading_layout import VISIBLE_PROSE, TextBlock
 from .touch_motion import TouchMotion
 from .viewport import Viewport
 
@@ -72,6 +73,7 @@ class PageObservation(TypedDict):
     effect: NotRequired[ActionEffect]
     controls: NotRequired[list[ControlHint]]
     visible_text: NotRequired[list[str]]
+    prose: NotRequired[list[TextBlock]]
     reading: NotRequired[ReadingLoad]
 
 
@@ -186,7 +188,7 @@ class BrowserWorker:
         timeout_seconds: float = RUN_TIMEOUT, text_hints: bool = False, recording: InputRecording | None = None,
         pointer_mode: PointerMode = "direct", text_input: TextInputMode = "insert",
         human_input: bool = False, touch_session: CDPSession | None = None,
-        touch_motion: TouchMotion = "linear", touch_seed: int = 0,
+        touch_motion: TouchMotion = "linear", touch_seed: int = 0, reading_layout: bool = False,
     ) -> None:
         self._page = page
         self._origin = origin(str(target))
@@ -196,6 +198,7 @@ class BrowserWorker:
         self._text_hints = text_hints
         self._recording = recording
         self._human_input = human_input
+        self._reading_layout = reading_layout
         self._touch = (
             VirtualTouchscreen(page.touchscreen, touch_session, self._dispatch_input,
                                motion=touch_motion, seed=touch_seed) if touch_session else None
@@ -327,6 +330,11 @@ class BrowserWorker:
                 observation["reading"] = await page.evaluate(_READING_LOAD)
             except Error as error:
                 self._record("reading_unavailable", message=str(error))
+        if self._reading_layout:
+            try:
+                observation["prose"] = await page.evaluate(VISIBLE_PROSE, observation["viewport"])
+            except Error as error:
+                self._record("reading_layout_unavailable", message=str(error))
         self._previous_visual_hash, self._last_visual_hash = self._last_visual_hash, digest
         return observation
 
@@ -588,7 +596,7 @@ async def browser_worker(
     timeout_seconds: float = RUN_TIMEOUT, text_hints: bool = False, record_input: bool = False,
     pointer_mode: PointerMode = "direct", text_input: TextInputMode = "insert",
     human_input: bool = False, viewport: Viewport = Viewport(), device: Device = "desktop",
-    touch_motion: TouchMotion = "linear", touch_seed: int = 0,
+    touch_motion: TouchMotion = "linear", touch_seed: int = 0, reading_layout: bool = False,
 ) -> AsyncIterator[BrowserWorker]:
     if target.username is not None:
         raise ValueError("The target URL must not contain credentials.")
@@ -627,6 +635,7 @@ async def browser_worker(
                     pointer_mode=pointer_mode, text_input=text_input, human_input=human_input,
                     touch_session=touch_session,
                     touch_motion=touch_motion, touch_seed=touch_seed,
+                    reading_layout=reading_layout,
                 )
                 page.on("console", worker._console_message)
                 page.on("pageerror", lambda error: worker._record("page_error", url=page.url, message=str(error)))

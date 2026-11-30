@@ -1,0 +1,34 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Trailhead information · Waymark</title>
+<link rel="stylesheet" href="site.css">
+<style>
+  .attention-case { padding-block: 40px 56px; }
+  .attention-case > h1 { margin-block: 12px; }
+  .attention-case article { max-width: 670px; }
+  .attention-case h2 { margin-block: 24px 12px; }
+  .attention-case p { line-height: 1.75; }
+  #route-details { margin-top: 24px; inline-size: min(174px, 100%); }
+</style>
+<main class="wrap attention-case">
+  <a href="index.html">Waymark home</a>
+  <h1>Fern Creek Loop</h1>
+  <article>
+    <h2 id="parking-heading" style="visibility: hidden">Weekend parking limits</h2>
+    <p id="trailhead-information">The main approach follows a narrow lane through the woods. Take your time on the last bend,
+      since people often cross there on their way to the creek. The picnic tables are next to the main path,
+      and the morning shade usually lasts well past breakfast. Drivers arriving on weekends need a blue permit after noon.
+      A board beside the entrance shows the position of the trail junction and the footbridge. Beyond the bridge,
+      the gravel surface gives way to a softer track and several low steps. You can return to the trailhead by
+      following the same signs back to the picnic tables.</p>
+  </article>
+  <a id="route-details" class="button" href="route.html?id=fern-creek">View route details</a>
+</main>
+<script type="module">
+  const variant = new URLSearchParams(location.search);
+  if (variant.get("heading") === "on") document.getElementById("parking-heading").style.visibility = "visible";
+  if (variant.get("label") === "generic") document.getElementById("route-details").textContent = "Continue";
+</script>
+</html>

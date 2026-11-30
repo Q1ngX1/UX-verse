@@ -3,6 +3,7 @@
 import argparse
 import asyncio
 import json
+import logging
 import re
 from dataclasses import asdict, dataclass
 from datetime import UTC, datetime
@@ -18,11 +19,13 @@ from uuid import uuid4
 import httpx
 from playwright.async_api import Error as BrowserError, Page
 
+from agent.attention import ATTENTION_MODES
 from agent.engine import AgentConfig, run_agent
 from browser.input_devices import ContinuousPointerMode
 from browser.touch_motion import add_touch_motion_arguments
 from browser.viewport import add_viewport_argument
 from logs import read_log
+from logs.report import write_report
 from models.decision import FLAT_DECISIONS, DecisionAdapter
 from models.local import LocalProvider
 
@@ -75,6 +78,23 @@ EXTERNAL = (
          r"\binternet assigned numbers authority\b"),
 )
 
+ATTENTION_CASES = (
+    Case("parking-prose", "/attention-lab.html?heading=off",
+         "Inspect the trailhead page and report the weekend parking rule as soon as you can read it.",
+         "/attention-lab.html", "#trailhead-information", "blue permit after noon",
+         r"(?is)(?=.*blue permit)(?=.*after noon)"),
+    Case("parking-heading", "/attention-lab.html?heading=on",
+         "Inspect the trailhead page and report the weekend parking rule as soon as you can read it.",
+         "/attention-lab.html", "#trailhead-information", "blue permit after noon",
+         r"(?is)(?=.*blue permit)(?=.*after noon)"),
+    Case("details-generic", "/attention-lab.html?label=generic",
+         "Open the route details link, then read and report the distance from the detail page.",
+         "/route.html?id=fern-creek", ".route-facts dd", "2.7 mi", r"\b2\.7\s*mi(?:les)?\b"),
+    Case("details-specific", "/attention-lab.html?label=specific",
+         "Open the route details link, then read and report the distance from the detail page.",
+         "/route.html?id=fern-creek", ".route-facts dd", "2.7 mi", r"\b2\.7\s*mi(?:les)?\b"),
+)
+
 
 async def inspect(page: Page, case: Case) -> dict[str, bool | str]:
     actual, expected = urlparse(page.url), urlparse(case.destination)
@@ -117,7 +137,7 @@ def required_actions_match(run_dir: Path, case: Case) -> bool:
 
 
 async def run(args: argparse.Namespace, mock_url: str, output: Path) -> None:
-    selected = MOCK if args.group == "mock" else EXTERNAL if args.group == "external" else MOCK + EXTERNAL
+    selected = {"mock": MOCK, "external": EXTERNAL, "attention": ATTENTION_CASES, "all": MOCK + EXTERNAL}[args.group]
     if args.case:
         selected = tuple(case for case in selected if case.name in args.case)
     if not selected:
@@ -142,8 +162,11 @@ async def run(args: argparse.Namespace, mock_url: str, output: Path) -> None:
                         AgentConfig(target=target, task=case.task, max_steps=args.steps, model_timeout_seconds=45,
                                     timeout_seconds=args.run_timeout, record_input=args.record_input,
                                     pointer_mode=args.pointer_mode, viewport=args.viewport, device=args.device,
-                                    touch_motion=args.touch_motion, touch_seed=args.touch_seed + repeat - 1),
+                                    touch_motion=args.touch_motion, touch_seed=args.touch_seed + repeat - 1,
+                                    mode=args.mode, attention=args.attention),
                         model, run_dir, inspect_final=inspect_final,
+                        model_metadata={"provider": "local", "requested_id": args.model,
+                                        "max_output_tokens": 512, "structured_output": True},
                     )
                     answer = result.answer or result.reason
                     answer_matches = case.answer is None or re.search(case.answer, answer, re.I) is not None
@@ -155,10 +178,16 @@ async def run(args: argparse.Namespace, mock_url: str, output: Path) -> None:
                               and bool(evidence.get("evidence_visible"))}
                 except (BrowserError, OSError, ValueError) as error:
                     record = {"passed": False, "error": str(error)}
-                row = {"repeat": repeat, "case": case.name, "group": "mock" if case in MOCK else "external",
+                group = "attention" if case in ATTENTION_CASES else "mock" if case in MOCK else "external"
+                row = {"repeat": repeat, "case": case.name, "group": group,
                        "touch_seed": args.touch_seed + repeat - 1,
                        "elapsed_seconds": round(monotonic() - started, 2), **record, "page": evidence,
                        "artifacts": run_dir.name}
+                if (run_dir / "actions.jsonl").is_file():
+                    try:
+                        row["html_report"] = write_report(run_dir, row).relative_to(output).as_posix()
+                    except (OSError, ValueError):
+                        logging.getLogger(__name__).warning("Could not generate the report in %s", run_dir, exc_info=True)
                 records.append(row)
                 print(json.dumps(row, ensure_ascii=False), flush=True)
                 (output / "report.json").write_text(json.dumps(
@@ -166,6 +195,7 @@ async def run(args: argparse.Namespace, mock_url: str, output: Path) -> None:
                      "record_input": args.record_input, "pointer_mode": args.pointer_mode,
                      "viewport": args.viewport.model_dump(), "device": args.device,
                      "touch_motion": args.touch_motion, "first_touch_seed": args.touch_seed,
+                     "mode": args.mode, "attention": args.attention,
                      "observation": "screenshot", "text_input": "keys", "runs": records},
                     ensure_ascii=False, indent=2,
                 ), encoding="utf-8")
@@ -173,7 +203,9 @@ async def run(args: argparse.Namespace, mock_url: str, output: Path) -> None:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--group", choices=("mock", "external", "all"), default="all")
+    parser.add_argument("--group", choices=("mock", "external", "attention", "all"), default="all")
+    parser.add_argument("--attention", choices=ATTENTION_MODES, default="off")
+    parser.add_argument("--mode", choices=("task", "explore"), default="task")
     parser.add_argument("--case", action="append")
     parser.add_argument("--repeats", type=int, default=2)
     parser.add_argument("--steps", type=int, default=10)

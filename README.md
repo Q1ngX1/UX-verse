@@ -369,6 +369,18 @@ By default, each run writes to a new directory under `runs/`. Use `--output` to 
 
 ### 关联运行事件 / Correlate run events
 
+Agent 运行结束后会在产物目录生成 `report.html` 和带版本的 `run-report.json`。可直接离线打开 HTML，查看可展开的决策与操作时间线、前后截图和统计。启用 `--record-input` 后，报告包含完整页面录像、输入事件和近似录像跳转。Benchmark 为每轮报告添加检查结果。分享时保留整个产物目录，以使相对路径有效。
+
+Each finished Agent run writes `report.html` and a versioned `run-report.json` to its artifact directory. Open the HTML offline for the expandable decision and action timeline, before-and-after screenshots, and statistics. With `--record-input`, the report includes full page recordings, input events, and approximate video seeking. Benchmark adds its checks to each run report. Share the entire artifact directory to preserve relative paths.
+
+报告记录运行时的模型提供方、请求模型、日志中的模型 ID、项目版本、Git 提交和工作区状态，以及 Python、Playwright 和运行参数。重建旧报告时，原日志没有的版本字段会显示为未记录。
+
+The report records the run-time model provider, requested and logged model IDs, project version, Git commit and worktree status, Python and Playwright versions, and run settings. Rebuilding an older report leaves version fields that were absent from the original logs unrecorded.
+
+用 `uv run --locked python -m logs.report PATH_TO_RUN` 可为已有运行重建报告。
+
+Use `uv run --locked python -m logs.report PATH_TO_RUN` to rebuild the report for an existing run.
+
 [`logs/`](logs/) 统一定义事件模型与 JSONL 读写。`RunEvents` 为同次运行的两份日志分配同一个 `run_id` 和跨文件连续的 `seq`，以 UTC 记录事件时间。`RunEvent` 校验来源、带时区的时间、版本和关联 ID。合并同一 `run_id` 的日志后按 `seq` 排序即可查看写入顺序。单独运行浏览器命令时，也会生成自己的运行 ID。
 
 `logs/` owns the event models and JSONL I/O. `RunEvents` assigns a shared `run_id` and a sequence number `seq` that spans both files, and records timestamps in UTC. `RunEvent` validates the source, timezone-aware timestamp, schema version, and correlation IDs. Merge records with the same `run_id` and sort by `seq` to recover write order. Standalone browser runs get their own run ID.
@@ -386,6 +398,34 @@ By default, each run writes to a new directory under `runs/`. Use `--output` to 
 停止决定和超预算的动作提议仍记录为模型决定，浏览器执行记录只对应已派发的动作。初始导航是浏览器动作，第一张截图从这里产生。
 
 Stop decisions and over-budget proposals are recorded as model decisions. Browser execution records correspond to dispatched actions. Initial navigation is a browser action and produces the first screenshot.
+
+## 注意力与扫读 / Attention and skimming
+
+在 CLI 中，自由探索默认使用 `--attention scan`，任务模式默认使用 `--attention off`。可显式切换三种模式。Python API 通过 `AgentConfig.attention` 选择，默认 `off`，方便程序对照。
+
+In the CLI, free exploration defaults to `--attention scan` and task mode defaults to `--attention off`. All three modes can be selected explicitly. Python callers select a mode through `AgentConfig.attention`, which defaults to `off` for controlled comparisons.
+
+| 模式 / Mode | 模型收到的画面 / Model input |
+| --- | --- |
+| `off` | 完整原图。 Original screenshot. |
+| `saliency` | 低分辨率全景配一个清晰区。用截图的局部对比度、细节和色彩选区，降低已观察区域的优先级，并周期性安排较低热度区域。 Coarse overview with a sharp region selected from local contrast, detail, and color. Previously observed regions lose priority, and cooler regions are periodically sampled. |
+| `scan` | 同样的显著性引导。焦点落在连续正文时，依照当前视口的实际换行揭示首行、第二行前部和后续行首。 Prose under the focus is sampled using actual viewport line wraps, exposing the first line, the first part of the second line, and later line starts. |
+
+`look` 可以指定需要看清的屏幕位置。首次看向正文时可先扫读，再查看所选正文的完整可见行。每次浏览器动作之间最多追加两次观察。同一画面的观察会积累，滚动或画面变化后重新定位。扫读的额外等待时间按本轮新增显示的词数估算，并计入已有推理时间。
+
+`look` requests a clearer view at a screen point. The first look at prose can skim it, and a follow-up can reveal its complete visible lines. Up to two extra looks are available between browser actions. Observations accumulate while the screen is unchanged, and scrolling or a visual change repositions them. Skimming dwell is estimated from words newly exposed in that view and includes elapsed inference time.
+
+运行目录保存原图、带观察框的预测热图、实际送给模型的画面以及观察坐标顺序。打开 `report.html` 的「模拟注意力」区可以并排核对。热图表示模拟显著性，鼠标和触控仍由各自的输入日志记录。
+
+Each run saves the original screenshot, predicted heatmap with focus boxes, exact model input, and ordered observation coordinates. Compare them in the Simulated Attention section of `report.html`. The heatmap visualizes simulated saliency, with mouse and touch input recorded in their own logs.
+
+用 Waymark 对照案例测试相同页面上的三种注意力配置。保持视口、模型、任务和步数相同，分别用 `off`、`saliency` 和 `scan` 运行以下命令。
+
+Use the Waymark cases to compare three attention settings on the same pages. Keep the viewport, model, task, and step budget fixed, and run the following command with `off`, `saliency`, and `scan`.
+
+```sh
+uv run --locked python -m tools.explorer_benchmark --group attention --mode explore --attention scan --repeats 3 --record-input
+```
 
 ## 交互问题调查 / Interaction investigations
 

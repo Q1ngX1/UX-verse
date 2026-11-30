@@ -51,5 +51,6 @@ class Completion:
 class ModelProvider(Protocol):
     async def complete_json(
         self, model_id: str, *, instructions: str, prompt: str, media: tuple[ImageInput | VideoInput, ...],
+        response_schema: dict[str, object] | None = None,
     ) -> Completion:
         ...

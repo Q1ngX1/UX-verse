@@ -31,6 +31,7 @@ class LocalProvider:
 
     async def complete_json(
         self, model_id: str, *, instructions: str, prompt: str, media: tuple[ImageInput | VideoInput, ...],
+        response_schema: dict[str, object] | None = None,
     ) -> Completion:
         if not model_id.strip():
             raise ValueError("A model ID is required.")
@@ -46,9 +47,10 @@ class LocalProvider:
             "messages": [{"role": "system", "content": instructions}, {"role": "user", "content": content}],
             "response_format": {"type": "json_object"},
         }
-        if self._response_schema is not None:
+        schema = response_schema if response_schema is not None else self._response_schema
+        if schema is not None:
             payload["response_format"] = {"type": "json_schema", "json_schema": {
-                "name": "ux_verse_decision", "strict": True, "schema": self._response_schema,
+                "name": "ux_verse_decision", "strict": True, "schema": schema,
             }}
         try:
             response = await self._client.post(self._url, json=payload, follow_redirects=False)
