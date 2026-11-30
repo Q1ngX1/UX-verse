@@ -187,7 +187,8 @@ def _timeline(root: Path, report: dict) -> str:
                 position = f' · ({fields["x"]}, {fields["y"]})' if "x" in fields and "y" in fields else ""
                 formatted.append(_details(f'{item["elapsed_ms"] / 1000:.3f}s · {name}{position}', _raw(item)))
             body += _details(f"输入命令和事件（{len(inputs)} 条）", "".join(formatted))
-        timeline.append((elapsed, _details(label, body)))
+        anchor = f' id="action-{_e(action_id)}"' if action_id else ""
+        timeline.append((elapsed, f'<details{anchor}><summary>{_e(label)}</summary>{body}</details>'))
     for decision_id, chain in by_decision.items():
         if decision_id not in used_decisions:
             last = chain[-1]
@@ -220,6 +221,71 @@ def _attention(root: Path, events: list[dict]) -> str:
     if not looks:
         return ""
     return "<section><h2>模拟注意力</h2><p>热图颜色表示预测显著性，框线标出本轮提供清晰像素的区域。</p>" + "".join(looks) + "</section>"
+
+
+UX_VERDICTS = {
+    "confirmed": "确认发现", "missed": "触发但未识别", "passed": "正常交互通过",
+    "false_positive": "误报", "unresolved": "结果待核验", "not_triggered": "未触发", "error": "运行错误",
+}
+
+DISCOVERY_STATES = {
+    "confirmed": "确认发现", "needs_review": "待复核", "false_positive": "误报",
+    "encountered_unreported": "已遇到，未识别", "not_encountered": "未遇到",
+    "normal_checked": "正常版已覆盖", "setup_error": "运行准备失败",
+}
+
+
+def _discovery_trial(root: Path, trial: dict) -> str:
+    check = trial["task_check"]
+    items = _table({
+        "任务独立验收": "通过" if check["passed"] else "未通过",
+        "看到信息来源": "是" if check["source_seen"] else "否",
+        "答案匹配": "是" if check["answer_matches"] else "否",
+        "预置问题状态": DISCOVERY_STATES[trial["issue_status"]],
+        "到达页面": " · ".join(trial["coverage"]["pages"]),
+        "观察状态": " · ".join(trial["coverage"]["states"]),
+    })
+    for finding in trial["claims"]:
+        items += f'<h3>{_e(finding["target"])} · {_e(DISCOVERY_STATES[finding["verdict"]])}</h3>'
+        items += f'<p>{_e(finding["observation"])}</p>'
+        for key, label in (("before", "操作前截图"), ("after", "观察截图")):
+            if path := _asset(root, finding.get(key) or ""):
+                items += f'<p><a href="{path}">{label}</a></p>'
+    if trial["opportunities"]:
+        views = []
+        for item in trial["opportunities"]:
+            path = _asset(root, item["after"])
+            evidence = f'<a href="{path}">截图</a>' if path else ""
+            views.append(f'<li>第 {item["step"]} 步 · {_e(item["actual"])} {evidence}</li>')
+        items += _details("浏览器独立观察", "<ul>" + "".join(views) + "</ul>")
+    return f'<section><h2>开放探索核验</h2>{items}</section>'
+
+
+def _ux_findings(root: Path, trial: dict) -> str:
+    parts = [f'<section><h2>UX 问题核验</h2><p>{_e(trial["case"])} · {_e(UX_VERDICTS[trial["verdict"]])}</p>']
+    if trial["verdict"] == "not_triggered":
+        parts.append("<p>运行没有执行满足核验条件的操作。</p>")
+    for check in trial["checks"]:
+        assessment = check.get("agent_assessment") or {}
+        details = _table({
+            "操作": f'{check["control"]} · 第 {check["step"]} 步',
+            "操作前状态": check["before"],
+            "Agent 操作前预期": check.get("agent_expectation") or "未记录",
+            "正常情况下的预期结果": check["expected"],
+            "页面实际结果": check["after"],
+            "Agent 对结果的描述": assessment.get("observation", "未记录"),
+            "核验结论": UX_VERDICTS[check["verdict"]],
+        })
+        frames = []
+        for key, caption in (("before_screenshot", "操作前"), ("after_screenshot", "操作后")):
+            if path := _asset(root, check.get(key) or ""):
+                frames.append(f'<figure><a href="{path}"><img src="{path}" loading="lazy" alt="{caption}"></a>'
+                              f'<figcaption>{caption}</figcaption></figure>')
+        timeline = f'<a href="#action-{_e(check["action_id"])}">查看原始操作与输入</a>'
+        parts.append(f'<div>{details}{timeline}<div class="frames">{"".join(frames)}</div></div>')
+    if trial["unverified_claims"]:
+        parts.append(_details("超出此用例核验范围的观察", _raw(trial["unverified_claims"])))
+    return "".join(parts) + "</section>"
 
 
 def render_html(root: Path, report: dict) -> str:
@@ -271,7 +337,7 @@ def render_html(root: Path, report: dict) -> str:
         "步数": result.get("steps", "—"), "模型调用": result.get("model_calls", "—"),
         "开始时间": report["started_at"],
     })
-    if benchmark:
+    if "passed" in benchmark:
         outcome = "通过" if benchmark.get("passed") else "未通过"
         summary += f"<h3>Benchmark · {outcome}</h3>" + _table({
             label: {True: "通过", False: "未通过", None: "无记录"}[value] for label, value in checks.items()
@@ -320,6 +386,8 @@ a {{ color: #125696; }}
 </style>
 <h1>UX-verse 运行报告</h1>
 <section><h2>运行结果</h2>{summary}</section>
+{_ux_findings(root, benchmark["ux"]) if "ux" in benchmark else ""}
+{_discovery_trial(root, benchmark["discovery"]) if "discovery" in benchmark else ""}
 <section><h2>运行环境与版本</h2>{run_details}</section>
 <section><h2>完整录像</h2>{videos}</section>
 {_attention(root, report["events"])}
@@ -352,6 +420,138 @@ def write_report(root: Path, benchmark: dict | None = None) -> Path:
     (root / "run-report.json").write_text(_json(report) + "\n", encoding="utf-8")
     destination = root / "report.html"
     destination.write_text(html, encoding="utf-8")
+    return destination
+
+
+def write_ux_benchmark_report(root: Path, manifest: dict) -> Path:
+    root = root.resolve()
+    labels = {"generic": "通用 Agent", "personas": "四种 Persona"}
+    summary_rows = []
+    for cohort, row in manifest["summary"].items():
+        cells = (
+            labels[cohort], row["runs"], ", ".join(row["valid_findings"]) or "—",
+            ", ".join(row["exposed_issues"]) or "—",
+            f'{row["issue_runs_confirmed"]}/{row["issue_runs_triggered"]}',
+            f'{row["normal_runs_with_false_positives"]}/{row["normal_runs_checked"]}',
+            row["not_triggered"], row["unverified_claims"], row["runtime_failures"],
+            row["browser_actions"], row["model_calls"],
+        )
+        summary_rows.append("<tr>" + "".join(f"<td>{_e(cell)}</td>" for cell in cells) + "</tr>")
+    trials = []
+    for row in manifest["runs"]:
+        path = _asset(root, f'{row["folder"]}/report.html')
+        proof = f'<a href="{path}">查看运行证据</a>' if path else _e(row.get("error", "—"))
+        cells = (row["case"], "预置问题" if row["variant"] == "issues" else "正常",
+                 labels[row["cohort"]], row["persona"], row["repeat"],
+                 UX_VERDICTS[row["verdict"]], row.get("result", {}).get("status", "—"))
+        trials.append("<tr>" + "".join(f"<td>{_e(cell)}</td>" for cell in cells) + f"<td>{proof}</td></tr>")
+    (root / "report.json").write_text(_json(manifest) + "\n", encoding="utf-8")
+    destination = root / "index.html"
+    destination.write_text(f"""<!doctype html>
+<html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>UX-verse · Waymark UX 基准</title>
+<style>
+:root {{ font: 16px/1.55 system-ui,sans-serif; color: #17253a; background: #edf1f5; }}
+body {{ max-width: 1150px; margin: 32px auto; padding: 0 16px; }}
+section {{ background: white; border: 1px solid #ccd5df; border-radius: 12px; padding: 18px; margin: 16px 0; }}
+.table {{ overflow-x: auto; }} table {{ border-collapse: collapse; width: 100%; }}
+th,td {{ text-align: left; padding: 8px; border-bottom: 1px solid #ccd5df; }}
+th {{ font-size: .9rem; background: #f4f7fa; }} a {{ color: #125696; }}
+</style>
+<h1>Waymark UX 基准</h1>
+<p>已记录 {len(manifest["runs"])} / {manifest["planned_runs"]} 轮。模型 {_e(manifest["model"])} · 每轮最多 {manifest["max_steps"]} 步。</p>
+<section><h2>分组结果</h2>
+<div class="table"><table><thead><tr><th>分组</th><th>轮次</th><th>有效发现（去重）</th><th>触发的问题</th>
+<th>识别／触发轮次</th><th>误报／正常核验轮次</th><th>未触发</th><th>未核验观察</th><th>运行失败</th><th>实际操作</th><th>模型调用</th>
+</tr></thead><tbody>{''.join(summary_rows)}</tbody></table></div></section>
+<section><h2>运行证据</h2><div class="table"><table><thead><tr><th>用例</th><th>版本</th><th>分组</th><th>访客</th>
+<th>重复</th><th>核验</th><th>任务状态</th><th>报告</th></tr></thead><tbody>{''.join(trials)}</tbody></table></div></section>
+<p><a href="report.json">下载 JSON 结果</a></p></html>""", encoding="utf-8")
+    return destination
+
+
+def write_discovery_report(root: Path, manifest: dict) -> Path:
+    root = root.resolve()
+
+    def link(path: str, label: str, fragment: str = "") -> str:
+        href = _asset(root, path)
+        return f'<a href="{href}{fragment}">{_e(label)}</a>' if href else _e(label)
+
+    labels = {"generic": "通用 Agent", "personas": "四种 Persona"}
+    headings = ("分组", "轮次", "任务通过", "页面数", "交互状态数", "遇到的预置问题", "确认的问题",
+                "确认轮次", "遇到未识别", "问题版未遇到", "误报／正常核验", "超时", "模型错误", "浏览器／准备错误")
+    summary = []
+    issue_rows = []
+    for cohort, counts in manifest["summary"].items():
+        statuses = counts["status_counts"]
+        values = (labels[cohort], counts["runs"], counts["tasks_passed"], len(counts["pages"]), len(counts["states"]),
+                  ", ".join(counts["encountered"]) or "—", ", ".join(counts["confirmed"]) or "—",
+                  counts["confirmed_runs"], counts["encountered_unreported"], counts["not_encountered"],
+                  f'{counts["false_positive_runs"]}/{counts["normal_checked_runs"]}', statuses.get("timeout", 0),
+                  statuses.get("model_error", 0), statuses.get("browser_error", 0) + statuses.get("setup_error", 0))
+        summary.append("<tr>" + "".join(f"<td>{_e(value)}</td>" for value in values) + "</tr>")
+        for issue, outcomes in counts["issue_outcomes"].items():
+            items = (issue, labels[cohort], outcomes["runs"], outcomes["confirmed"],
+                     outcomes["encountered_unreported"], outcomes["not_encountered"], outcomes["other"])
+            issue_rows.append("<tr>" + "".join(f"<td>{_e(value)}</td>" for value in items) + "</tr>")
+
+    findings = []
+    for group in manifest["findings"]:
+        body = ""
+        if group.get("reproduction"):
+            body += _table({"复现步骤": group["reproduction"], "正常结果": group["expected"]})
+        baseline = group.get("normal_reference")
+        if baseline:
+            body += f'<p>{link(baseline["folder"] + "/" + baseline["screenshot"], "正常版参照截图")}</p>'
+        for item in group["evidence"]:
+            folder = item["folder"]
+            heading = f'{item["task"]} · {labels[item["cohort"]]} · {item["role"]} · 第 {item["step"]} 步'
+            evidence = [link(folder + "/report.html", "本轮报告")]
+            if item["action_id"]:
+                evidence.append(link(folder + "/report.html", "原始操作", "#action-" + _e(item["action_id"])))
+            if item["before"]:
+                evidence.append(link(folder + "/" + item["before"], "操作前"))
+            if item["after"]:
+                evidence.append(link(folder + "/" + item["after"], "观察截图"))
+            steps = "".join(f'<li>{_e(step["page"])} · {_e(step["action"]["type"])} · '
+                            f'{link(folder + "/" + step["screenshot"], "截图")}</li>' for step in item["steps"])
+            content = _table({"Agent 观察": item["observation"], "页面实际结果": item.get("actual") or "待复核"})
+            body += _details(heading, content + "<p>" + " · ".join(evidence) + f"</p><ol>{steps}</ol>")
+        title = f'{DISCOVERY_STATES[group["status"]]} · {group["title"]} · {len(group["evidence"])} 条证据'
+        findings.append(_details(title, body))
+
+    trials = []
+    for row in manifest["runs"]:
+        values = (row["task"], row["variant"], labels[row["cohort"]], row["persona"],
+                  DISCOVERY_STATES[row["issue_status"]], row.get("result", {}).get("status", "setup_error"),
+                  "通过" if row.get("task_check", {}).get("passed") else "未通过")
+        details = link(row["folder"] + "/report.html", "查看证据") if not row.get("error") else _e(row["error"])
+        trials.append("<tr>" + "".join(f"<td>{_e(value)}</td>" for value in values) + f"<td>{details}</td></tr>")
+
+    (root / "report.json").write_text(_json(manifest) + "\n", encoding="utf-8")
+    destination = root / "index.html"
+    destination.write_text(f"""<!doctype html>
+<html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>UX-verse · 开放探索对照</title><style>
+:root {{ font: 16px/1.55 system-ui,sans-serif; color: #17253a; background: #edf1f5; }}
+body {{ max-width: 1150px; margin: 32px auto; padding: 0 16px; }}
+section,details {{ background: white; border: 1px solid #ccd5df; border-radius: 10px; padding: 14px; margin: 12px 0; }}
+.table {{ overflow-x: auto; }} table {{ border-collapse: collapse; width: 100%; }}
+th,td {{ text-align: left; padding: 8px; border-bottom: 1px solid #ccd5df; }}
+th {{ font-size: .9rem; background: #f4f7fa; }} summary {{ cursor: pointer; }} a {{ color: #125696; }}
+dt {{ font-weight: 600; }} dd {{ margin: 0 0 6px; }}
+</style><h1>Waymark 开放探索对照</h1>
+<p>{len(manifest["runs"])} / {manifest["planned_runs"]} 轮 · {_e(manifest["model"])} · 每轮 {manifest["max_steps"]} 步、每次模型调用 {manifest["max_output_tokens"]} 输出 token 上限</p>
+<section><h2>覆盖与识别</h2><div class="table"><table><thead><tr>{''.join(f'<th>{_e(h)}</th>' for h in headings)}</tr></thead>
+<tbody>{''.join(summary)}</tbody></table></div>
+{_details("各组实际到达的页面与状态", _raw({cohort: {k: row[k] for k in ('pages', 'states')} for cohort, row in manifest['summary'].items()}))}
+</section><section><h2>预置问题逐项覆盖</h2><div class="table"><table><thead><tr>
+<th>问题</th><th>分组</th><th>问题版轮次</th><th>确认发现</th><th>遇到未识别</th><th>未遇到</th><th>其他结果</th>
+</tr></thead><tbody>{''.join(issue_rows)}</tbody></table></div></section>
+<section><h2>问题清单</h2>{''.join(findings) or '<p>尚无 Agent 提出的问题。</p>'}</section>
+<section><h2>逐轮证据</h2><div class="table"><table><thead><tr><th>任务</th><th>版本</th><th>分组</th><th>角色</th>
+<th>问题状态</th><th>运行状态</th><th>任务验收</th><th>证据</th></tr></thead><tbody>{''.join(trials)}</tbody></table></div></section>
+<p><a href="report.json">下载 JSON 结果</a></p></html>""", encoding="utf-8")
     return destination
 
 

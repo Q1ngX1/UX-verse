@@ -60,6 +60,8 @@ You can also use `--provider openai` or `--provider openrouter`. Set the provide
 | 桌面和移动交互 / Desktop and mobile interaction | 在 Chromium 中模拟鼠标、键盘、触控和不同大小的视口。 Simulate mouse, keyboard, and touch input across viewport sizes in Chromium. |
 | 注意力与扫读 / Attention and skimming | 对比完整截图、显著性聚焦和正文扫读，并检查模型实际收到的图像。 Compare full screenshots, saliency-based focus, and prose skimming, then inspect the images the model received. |
 | 受控交互调查 / Controlled interaction investigations | 在独立会话中重放基线和对照，改变一个页面参数或一个鼠标路径途经点。 Replay a baseline and comparison in separate sessions, changing one page parameter or one pointer waypoint. |
+| UX 核验与角色对照 / UX verification and persona comparison | 在 Waymark 核验 Agent 的交互发现，比较通用和 Persona 运行的覆盖与识别结果。 Verify interaction findings on Waymark and compare coverage and recognition across generic and persona runs. |
+| 开放探索 / Open discovery | 用目标描述让 Agent 自行探索 Waymark，并将各角色的观察合并成带截图的问题清单。 Give agents goals to explore Waymark and merge observations across personas into a list of findings with screenshots. |
 | 可回看的运行证据 / Reviewable run evidence | 离线查看决策、执行结果与前后截图，可选录制视频和输入事件。 Review decisions, browser outcomes, and before-and-after screenshots offline, with optional video and input recording. |
 
 ## 运行证据 / Run evidence
@@ -107,15 +109,39 @@ uv run --locked python -m agent.evaluator mock/menu-prediction.json runs/menu-pr
 
 In a local verification run, the target page was reached in 0 of 3 trials with the cone off and in all 3 trials with it on. See `index.html` and `evaluation.json` for screenshots and results from each trial.
 
+### 核验 UX 问题与比较访客角色 / Verify UX findings and compare personas
+
+启动本地视觉模型后，运行正常版与预置问题版的 Waymark 停车任务。报告将 Agent 点击前的预期、点击后的描述、浏览器核验结果和前后截图关联到同一次操作。
+
+Start the local vision model to run the Waymark parking task against the normal and seeded variants. The report ties the agent's prediction and description, the browser check, and both screenshots to the same click.
+
+```sh
+uv run --locked python -m tools.ux_benchmark --case W05
+```
+
+省略 `--case` 可运行三个用例。加上 `--compare-personas` 可在相同任务和预算下比较四次通用运行与四种访客角色。打开命令打印的 `index.html` 查看汇总和逐轮证据。[UX 基准指南](docs/usage.md#ux-问题基准与-persona-对照--ux-benchmark-and-persona-comparison)
+
+Omit `--case` to run all three cases. Add `--compare-personas` to compare four generic runs with four visitor personas under the same task and budget. Open `index.html` in the printed output directory for the summary and individual evidence. [UX benchmark guide](docs/usage.md#ux-问题基准与-persona-对照--ux-benchmark-and-persona-comparison)
+
+### 使用目标驱动开放探索 / Explore from user goals
+
+启动本地视觉模型后，让 Agent 自己寻找已收藏的路线、季节通行建议和停车地点。输出的 `index.html` 提供两组的页面覆盖、问题识别和去重证据。[开放探索指南](docs/usage.md#开放探索与跨-persona-汇总--open-discovery-and-persona-aggregation)
+
+Start the local vision model, then let the agents find a saved hike, seasonal access advice, and parking from the homepage. Open `index.html` in the printed directory to compare coverage and recognition and review deduplicated evidence. [Open discovery guide](docs/usage.md#开放探索与跨-persona-汇总--open-discovery-and-persona-aggregation)
+
+```sh
+uv run --locked python -m tools.ux_discovery --compare-personas
+```
+
 ## 工作原理与路线图 / How it works and roadmap
 
 Playwright Worker 截取当前视口。Explorer 将截图和任务上下文交给视觉模型，校验下一步操作，再由 Worker 执行。每轮观测和操作都进入运行记录，指定的交互问题可交给 Evaluator 在独立会话中复现。
 
 The Playwright worker captures the current viewport. The Explorer passes the screenshot and task context to a vision model, validates the proposed action, and sends it to the worker. Observations and actions are recorded throughout the run. The Evaluator can reproduce a configured interaction issue in separate sessions.
 
-下一步探索跨 Persona 的任务对照、视觉与可用性评价量表，以及汇总多次运行证据的报告。单次结果取决于任务、模型和页面配置，适合用来提出可由真实用户研究检验的假设。[研究设计与路线图](docs/design.md)
+下一步将 Persona 对照扩展到更多任务和网站，并完善视觉与可用性评价量表。单次结果取决于任务、模型和页面配置，适合用来提出可由真实用户研究检验的假设。[研究设计与路线图](docs/design.md)
 
-Planned work includes comparisons across personas, rubrics for visual design and usability, and reports that combine evidence across runs. Individual results depend on the task, model, and page configuration. They can suggest hypotheses to test with real users. [Research design and roadmap](docs/design.md)
+Planned work includes expanding persona comparisons to more tasks and sites and developing rubrics for visual design and usability. Individual results depend on the task, model, and page configuration. They can suggest hypotheses to test with real users. [Research design and roadmap](docs/design.md)
 
 ## 开发与许可 / Development and licensing
 

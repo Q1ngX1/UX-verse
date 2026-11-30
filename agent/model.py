@@ -13,15 +13,33 @@ MobileAction = Annotated[Tap | Swipe | CenterReading | KeyText | Wait, Field(dis
 ExplorerAction = DesktopAction | MobileAction
 
 
+class InteractionAssessment(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True, frozen=True, str_strip_whitespace=True)
+
+    outcome: Literal["as_expected", "no_effect", "unexpected_effect", "uncertain"]
+    observation: Annotated[str, Field(min_length=1, max_length=500)]
+
+
+class Finding(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True, frozen=True, str_strip_whitespace=True)
+
+    kind: Literal["missing_control", "broken_link", "unexpected_result", "no_effect", "other"]
+    target: Annotated[str, Field(min_length=1, max_length=120)]
+    observation: Annotated[str, Field(min_length=1, max_length=400)]
+
+
 class DecisionBase(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True, frozen=True, str_strip_whitespace=True)
 
     reason: Annotated[str, Field(min_length=1, max_length=500)]
+    assessment: InteractionAssessment | None = None
+    finding: Finding | None = None
 
 
 class Act(DecisionBase):
     type: Literal["act"]
     action: ExplorerAction
+    expected_effect: Annotated[str, Field(min_length=1, max_length=500)] | None = None
 
 
 class Stop(DecisionBase):
@@ -68,6 +86,7 @@ class HistoryEntry:
     action: ExplorerAction | HoverPath
     visual_change: bool
     visual_cycle: bool = False
+    expected_effect: str | None = None
 
 
 @dataclass(frozen=True)
@@ -83,6 +102,9 @@ class DecisionRequest:
     investigation_question: str | None = None
     investigation_result: str | None = None
     attention_looks: int | None = None
+    assess_interactions: bool = False
+    previous_click_screenshot: bytes | None = None
+    discover_issues: bool = False
 
 
 @dataclass(frozen=True)

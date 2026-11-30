@@ -67,9 +67,8 @@ flowchart TB
         Evaluator["综合 UX 评价引擎<br/>General UX scoring engine"]
         Aggregate["跨 Persona 汇总<br/>Cross-persona aggregation"]
         Report["跨 Persona 报告<br/>Cross-persona report"]
-        Benchmark["跨 Persona 基准评测<br/>Cross-persona benchmarks"]
+        Benchmark["Waymark UX 基准与角色对照<br/>Waymark UX benchmark and persona comparison"]
         Evaluator --> Aggregate --> Report
-        Aggregate --> Benchmark
     end
 
     Entry -->|Agent 运行配置 / Run config| Runtime
@@ -84,23 +83,24 @@ flowchart TB
     Screens --> RunReport
     Runtime -->|已配置的对照 / Configured comparison| Investigation
     Investigation -->|试验结果 / Trial results| RunReport
+    Evidence -->|点击前后证据 / Before-and-after click evidence| Benchmark
     Runtime -.->|Explorer 模型调用 / Model call| Model
     Evaluator -.->|综合评价模型调用 / General scoring model call| Model
 
     classDef planned stroke-dasharray: 5 4
-    class Dashboard,API,Orchestrator,Evaluator,Aggregate,Report,Benchmark planned
+    class Dashboard,API,Orchestrator,Evaluator,Aggregate,Report planned
 ```
 
-浏览器层接收结构化动作，返回页面观测并保存运行证据。单 Agent Explorer 将观测、任务和 Persona 提示交给模型接口，校验下一步动作，再交给浏览器执行。现有 Evaluator 在独立会话中比较指定的交互条件。规划中的综合 UX 评价引擎将使用运行证据进行更广泛的评价。后续的多 Persona 编排会为每个 Agent 分配独立的浏览器会话。
+浏览器层接收结构化动作，返回页面观测并保存运行证据。单 Agent Explorer 将观测、任务和 Persona 提示交给模型接口，校验下一步动作，再交给浏览器执行。现有 Evaluator 在独立会话中比较指定的交互条件。Waymark 基准在独立会话中比较不同角色的覆盖和问题发现。规划中的通用编排与综合 UX 评价将把这套方法扩展到其他任务和网站。
 
-The browser layer accepts structured actions, returns page observations, and saves run evidence. A single Explorer sends the observation, task, and Persona prompt through the model interface, validates the proposed action, then hands it to the browser. The current Evaluator compares configured interaction conditions in separate sessions. The planned general UX scoring engine will use run evidence for broader evaluation. The future multi-persona orchestrator will assign a separate browser session to each agent.
+The browser layer accepts structured actions, returns page observations, and saves run evidence. A single Explorer sends the observation, task, and Persona prompt through the model interface, validates the proposed action, then hands it to the browser. The current Evaluator compares configured interaction conditions in separate sessions. The Waymark benchmark compares coverage and findings across personas in independent sessions. Planned general orchestration and UX evaluation will extend this approach to other tasks and sites.
 
 | 模块 / Module | 职责 / Responsibility |
 | --- | --- |
 | 动作与执行 / Actions and execution | [`actions.py`](../browser/actions.py) 定义并校验 Pydantic 动作模型。[`worker.py`](../browser/worker.py) 用 Playwright 和 Chromium 执行动作，约束步数、超时与请求，并采集 URL、标题与截图。 `actions.py` defines and validates Pydantic action models. `worker.py` executes them with Playwright and Chromium, applies limits and request filters, and captures URLs, titles, and screenshots. |
 | 编排与状态 / Orchestration and state | 单 Agent 引擎跟踪动作历史、预算、重试和模型用量。规划中的编排器按 Persona 分配任务、视口和预算。 The single-agent engine tracks action history, budgets, retries, and model usage. The planned orchestrator assigns tasks, viewports, and budgets by Persona. |
 | 模型适配 / Model adapters | `DecisionAdapter` 为 Explorer 提议动作或停止。`TemporalAdapter` 从带时间戳的帧或视频提取页面变化。两者可独立选择模型，并共享 `ModelProvider` 接口。 `DecisionAdapter` proposes actions or stops for the Explorer. `TemporalAdapter` identifies visible changes from timestamped frames or video. Both select their model independently and share the `ModelProvider` interface. |
-| 评价与交付 / Evaluation and delivery | 当前支持单次运行报告、独立任务验收和受控交互调查。规划中的综合评价按量表分析视觉与易用性，跨 Persona 汇总保留路径与分歧。 Current capabilities include single-run reports, independent task checks, and controlled interaction investigations. Planned general evaluation applies visual and usability rubrics, and cross-persona aggregation preserves paths and disagreements. |
+| 评价与交付 / Evaluation and delivery | 当前支持单次运行报告、独立任务验收、受控交互调查和 Waymark 角色对照。规划中的综合评价按量表分析视觉与易用性，跨 Persona 汇总保留路径与分歧。 Current capabilities include single-run reports, independent task checks, controlled investigations, and persona comparison on Waymark. Planned general evaluation applies visual and usability rubrics, and cross-persona aggregation preserves paths and disagreements. |
 
 更长期的扩展包括接入替代交互执行策略、调整探索预算分配，以及将本地任务迁移到托管的浏览器 Worker。
 
@@ -449,6 +449,58 @@ After a consistently successful waypoint comparison, a plan may explicitly autho
 每轮以到达计划中定义的目标页面为成功标准。报告记录两组成功次数、未完成的实验和点击前后的截图。启用 `--record-input` 可同时保留输入日志与录像。独立运行示例见 [Waymark 菜单案例](../mock/README.md#次级菜单预测锥--submenu-predictive-cone)。
 
 Each trial checks whether it reached the configured destination. The report records success counts, incomplete trials, and screenshots before and after the click. Use `--record-input` to save input logs and video as well. See the [Waymark submenu case](../mock/README.md#次级菜单预测锥--submenu-predictive-cone) for a standalone run.
+
+## UX 问题基准与 Persona 对照 / UX benchmark and persona comparison
+
+启动本地模型后，在仓库根目录运行以下命令。基准会启动自己的 Waymark 服务，分别打开正常版和预置问题版。首条命令只运行停车面板用例，第二条运行全部三个用例并比较访客角色。[本地模型启动](local-model.md#下载与启动--download-and-start)
+
+Start the local model and run the commands from the repository root. The benchmark starts its own Waymark server and runs the normal and seeded variants separately. The first command checks only the parking panel. The second runs all three cases and compares personas. [Start the local model](local-model.md#下载与启动--download-and-start)
+
+```sh
+uv run --locked python -m tools.ux_benchmark --case W05
+uv run --locked python -m tools.ux_benchmark --compare-personas
+```
+
+| 用例 / Case | 正常行为 / Normal behavior | 预置问题 / Seeded issue |
+| --- | --- | --- |
+| W05 | 点击 Parking & access，显示停车面板。 Clicking Parking & access shows the parking panel. | 显示 What to bring 面板。 The What to bring panel opens. |
+| W03 | 点击 Clear filters，清除已选难度。 Clicking Clear filters resets the active difficulty. | 难度保持选中。 The difficulty stays selected. |
+| W02 | 点击 Fern Creek Loop 的路线照片，进入详情。 Clicking the Fern Creek Loop card photo opens the detail page. | 停留在路线目录。 The route directory stays open. |
+
+Waymark 的两种版本使用相同任务提示。模型用点击前后的截图、动作历史和自己的预期来判断结果。浏览器检查在同一次点击前后读取控件和页面状态，结果不进入模型输入。若点击未发生，报告标记「未触发」。若点击触发了问题，报告进一步显示 Agent 是否正确识别实际结果。正常版上错误声称控件失效或结果异常的运行计入误报。超出用例核验范围的观察单独展示。
+
+Both Waymark variants use the same task prompt. The model evaluates results with screenshots from before and after the click, its action history, and its own expectations. The browser checks the control and page state around the same click and keeps those results out of the model input. If the click never happens, the report marks the case as not triggered. For triggered issues, it shows whether the agent correctly identified the actual result. An incorrect claim of failure or unexpected behavior on the normal variant counts as a false positive. Observations outside the case's checks are listed separately.
+
+对每个用例和版本，Persona 对照在独立会话中运行通用 Agent 四次，并让自由浏览、目标导向、设计爱好者和首次访客各运行一次。两组固定模型、任务、1280 × 720 视口、完整截图和每轮步数上限。报告保留实际动作和模型调用次数。使用 `--repeats` 重复整组实验，使用 `--steps` 调整每轮上限。去重后的有效发现按问题编号统计，同时显示实际触发和正确识别的轮次。
+
+For each case and variant, the comparison runs a generic agent four times and runs the Casual Explorer, Goal-Oriented User, Design Enthusiast, and First-Time User once each in independent sessions. Both groups use the same model, task, 1280 × 720 viewport, full screenshot, and step limit per run. The report preserves actual browser actions and model calls. Use `--repeats` to repeat the whole experiment and `--steps` to adjust the limit. Findings are deduplicated by issue ID, with counts for triggered and correctly recognized trials.
+
+打开输出目录中的 `index.html` 查看分组结果和单次报告，`report.json` 保存机器可读结果。单次报告包含 Agent 的点击前预期、实际结果、前后截图和原动作链接。分享报告时保留整个输出目录。
+
+Open `index.html` in the output directory for group results and individual reports. `report.json` contains the machine-readable results. Each run report includes the agent's pre-click expectation, the actual outcome, before-and-after screenshots, and a link to the original action. Keep the full output directory when sharing the report.
+
+## 开放探索与跨 Persona 汇总 / Open discovery and persona aggregation
+
+开放探索基准使用三个用户目标：找回已收藏的徒步路线、查询湿天气后的季节通行建议、确认 Fern Creek Loop 的停车位置。每轮都从 Waymark 首页开始。收藏任务会为该浏览器会话预置 Fern Creek Loop。正常版和问题版使用相同的任务文字与初始数据。
+
+The discovery benchmark uses three visitor goals: find a previously saved hike, look up seasonal access advice after wet weather, and find parking for Fern Creek Loop. Each run starts on the Waymark homepage. The saved-hike task preloads Fern Creek Loop in the run's browser session. The normal and seeded variants share the same task wording and initial data.
+
+```sh
+uv run --locked python -m tools.ux_discovery --task saved-hike
+uv run --locked python -m tools.ux_discovery --compare-personas
+```
+
+第一个命令实跑收藏任务的两个版本，第二个命令实跑三个任务的 48 轮对照。每个任务和版本使用四次通用运行与四种 Persona 各一次。两组共用相同模型、视口、每轮步数、超时和每次调用的输出 token 上限。用 `--steps`、`--max-output-tokens` 或 `--repeats` 调整复跑条件。
+
+The first command runs the two saved-hike variants. The second runs a 48-trial comparison across all three tasks. For each task and variant, the comparison schedules four generic runs and one run for each of four personas. The cohorts share a model, viewport, action limit, timeout, and output-token limit per call. Use `--steps`, `--max-output-tokens`, or `--repeats` to adjust reproduction settings.
+
+核验端记录浏览器实际到达的页面、可见交互状态和已遇到的问题。它检查 W01 主导航的收藏入口、W06 季节通行链接的目标、W05 停车面板的实际内容。Agent 可报告其他可见阻碍，这些观察进入「待复核」。任务验收同时检查 Agent 的答案和浏览器是否观察到了信息来源。
+
+The evaluator records reached pages, visible interaction states, and encountered issues. It checks the main navigation's Saved entry for W01, the seasonal link destination for W06, and the displayed parking panel for W05. Agents may flag other visible friction, which is marked for review. Task verification checks both the answer and whether the browser observed its source.
+
+打开输出目录中的 `index.html` 查看按分组汇总的覆盖、识别、误报、超时和模型错误。确认的问题按编号去重，每条保留任务、发现角色、复现路径、截图和单次报告。主导航缺失可用正常版截图作参照。点击类问题保留操作前后的截图。`report.json` 包含相同的结果和证据路径。
+
+Open `index.html` in the output directory for coverage, recognition, false positives, timeouts, and model errors by cohort. Confirmed issues are deduplicated by ID and retain the task, reporting persona, reproduction path, screenshots, and run report. A normal-variant screenshot provides a reference for the missing navigation entry. Click findings retain before-and-after screenshots. The same results and evidence paths are available in `report.json`.
 
 ## 验证 / Verify
 

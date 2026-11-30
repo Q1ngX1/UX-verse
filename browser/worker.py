@@ -7,7 +7,7 @@ from math import cos, sin, tau
 from pathlib import Path
 from random import random, uniform
 from time import monotonic, perf_counter
-from typing import NotRequired, TypedDict
+from typing import Any, NotRequired, TypedDict
 from urllib.parse import urlsplit
 from uuid import uuid4
 
@@ -180,6 +180,9 @@ def origin(url: str) -> tuple[str, str | None, int | None]:
     return parts.scheme, parts.hostname, default_port if port is None else port
 
 
+ActionInspector = Callable[[Page, Action, dict[str, Any] | None], Awaitable[dict[str, Any] | None]]
+
+
 class BrowserWorker:
     """Execute one action at a time and record the resulting browser state."""
 
@@ -189,6 +192,7 @@ class BrowserWorker:
         pointer_mode: PointerMode = "direct", text_input: TextInputMode = "insert",
         human_input: bool = False, touch_session: CDPSession | None = None,
         touch_motion: TouchMotion = "linear", touch_seed: int = 0, reading_layout: bool = False,
+        inspect_action: ActionInspector | None = None,
     ) -> None:
         self._page = page
         self._origin = origin(str(target))
@@ -199,6 +203,7 @@ class BrowserWorker:
         self._recording = recording
         self._human_input = human_input
         self._reading_layout = reading_layout
+        self._inspect_action = inspect_action
         self._touch = (
             VirtualTouchscreen(page.touchscreen, touch_session, self._dispatch_input,
                                motion=touch_motion, seed=touch_seed) if touch_session else None
@@ -556,6 +561,7 @@ class BrowserWorker:
                     if self._last_observation_id is not None and not self._human_input:
                         before_scroll = await self._page.evaluate("() => [scrollX, scrollY]")
                     rejection = None
+                    inspection = await self._inspect_action(self._page, action, None) if self._inspect_action else None
                     try:
                         if typing is not None:
                             self._check_typing_budget(typing_seconds)
@@ -569,6 +575,8 @@ class BrowserWorker:
                     )
                     if rejection is not None and "effect" in state:
                         state["effect"]["rejected"] = rejection
+                    if inspection is not None and rejection is None and self._inspect_action is not None:
+                        fields["inspection"] = await self._inspect_action(self._page, action, inspection)
             except (Error, ValueError, TimeoutError, asyncio.CancelledError) as error:
                 self._record(
                     "action", **fields, status="failed", after_url=self._page.url,
@@ -597,6 +605,8 @@ async def browser_worker(
     pointer_mode: PointerMode = "direct", text_input: TextInputMode = "insert",
     human_input: bool = False, viewport: Viewport = Viewport(), device: Device = "desktop",
     touch_motion: TouchMotion = "linear", touch_seed: int = 0, reading_layout: bool = False,
+    inspect_action: ActionInspector | None = None,
+    initialize_page: Callable[[Page], Awaitable[None]] | None = None,
 ) -> AsyncIterator[BrowserWorker]:
     if target.username is not None:
         raise ValueError("The target URL must not contain credentials.")
@@ -627,6 +637,8 @@ async def browser_worker(
                 if recording:
                     await recording.install(context)
                 page = await context.new_page()
+                if initialize_page is not None:
+                    await initialize_page(page)
                 touch_session = await context.new_cdp_session(page) if device == "mobile" else None
                 worker = BrowserWorker(
                     page, target, output, emit, control_hints=control_hints,
@@ -636,6 +648,7 @@ async def browser_worker(
                     touch_session=touch_session,
                     touch_motion=touch_motion, touch_seed=touch_seed,
                     reading_layout=reading_layout,
+                    inspect_action=inspect_action,
                 )
                 page.on("console", worker._console_message)
                 page.on("pageerror", lambda error: worker._record("page_error", url=page.url, message=str(error)))
