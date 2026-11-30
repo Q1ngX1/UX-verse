@@ -14,9 +14,10 @@ from browser.actions import MAX_STEPS, CenterReading, Click, Navigate, PointerAc
 from browser.input_devices import REACTION_TIME_MS, ContinuousPointerMode, Device
 from browser.touch_motion import TouchMotion
 from browser.viewport import Viewport
-from browser.worker import RUN_TIMEOUT, ActionEffect, BrowserWorker, PageObservation, browser_worker
+from browser.worker import RUN_TIMEOUT, ActionEffect, BrowserWorker, PageObservation, browser_worker, origin
 from logs import EventSink, RunEvents
 
+from .evaluator import Investigation, evaluate
 from .model import (
     DEVICE_DECISIONS,
     Act,
@@ -24,6 +25,7 @@ from .model import (
     DecisionRequest,
     ExplorerModel,
     HistoryEntry,
+    Investigate,
     ModelError,
     ModelReply,
     Mode,
@@ -56,11 +58,16 @@ class AgentConfig(BaseModel):
     device: Device = "desktop"
     touch_motion: TouchMotion = "linear"
     touch_seed: int = 0
+    investigation: Investigation | None = None
 
     @model_validator(mode="after")
     def require_task_for_task_mode(self) -> "AgentConfig":
         if self.mode == "task" and self.task is None:
             raise ValueError("Task mode requires a task.")
+        if self.investigation is not None and (
+            self.device != "desktop" or origin(str(self.target)) != origin(str(self.investigation.target))
+        ):
+            raise ValueError("Pointer investigations require a desktop run and a plan on the target origin.")
         return self
 
 
@@ -192,7 +199,10 @@ class _Run:
                 try:
                     decision = DEVICE_DECISIONS[request.device].validate_json(reply.decision_json)
                     decision = _position_before_answer(decision, request)
-                    if isinstance(decision, Act):
+                    if isinstance(decision, Investigate):
+                        if request.investigation_question is None:
+                            raise ValueError("No investigation is currently available.")
+                    elif isinstance(decision, Act):
                         action = decision.action
                         width, height = request.observation.width, request.observation.height
                         if isinstance(action, PointerAction) and (action.x >= width or action.y >= height):
@@ -245,13 +255,17 @@ class _Run:
         )
 
     async def explore(self, worker: BrowserWorker) -> tuple[Status, str, str | None]:
+        deadline = perf_counter() + self.config.timeout_seconds
         page = await worker.execute(Navigate(url=self.config.target))
         history: list[HistoryEntry] = []
         read_views: set[tuple[str, str]] = set()
         refreshed_after_idle = False
+        investigation_result = None
         while True:
             observed_at = perf_counter()
             remaining = self.config.max_steps - self.steps
+            plan = self.config.investigation
+            can_investigate = plan is not None and investigation_result is None and remaining > 0
             request = DecisionRequest(
                 task=self.config.task or "Explore the site's visible navigation and describe what you observed.",
                 persona=self.config.persona,
@@ -260,9 +274,45 @@ class _Run:
                 steps_remaining=remaining,
                 mode=self.config.mode,
                 device=self.config.device,
+                investigation_question=plan.question if can_investigate and plan is not None else None,
+                investigation_result=investigation_result,
             )
             decision_id, action_id = uuid4().hex, uuid4().hex
-            decision = await self.decide(request, page, decision_id=decision_id, action_id=action_id)
+            if (can_investigate and plan is not None and page["url"] == str(plan.target)
+                    and len(history) >= 2 and all(entry.visual_cycle for entry in history[-2:])):
+                decision = Investigate(type="investigate", reason="Two actions returned to earlier views on the investigation page.")
+                self.record("investigation_triggered", decision_id=decision_id, observation_id=page["observation_id"],
+                            trigger="visual_cycle")
+            else:
+                decision = await self.decide(request, page, decision_id=decision_id, action_id=action_id)
+            if isinstance(decision, Investigate):
+                reserve = min(self.config.model_timeout_seconds + 2, self.config.timeout_seconds / 3)
+                investigation_result, workaround = await self.investigate(
+                    decision, page, decision_id, deadline - perf_counter() - reserve,
+                )
+                _, refreshed = await worker.idle(0, page=page, decision_id=decision_id, reading=True, wander=False)
+                page = refreshed or page
+                self.record("task_resumed", decision_id=decision_id, checkpoint_url=page["url"],
+                            observation_id=page["observation_id"], after_steps=self.steps)
+                if (workaround and plan is not None and page["url"] == str(plan.target)
+                        and remaining >= len(plan.setup) + 2):
+                    path = plan.movement.model_copy(update={"via": plan.comparison_waypoint})
+                    before_url = page["url"]
+                    for action in (*plan.setup, path, plan.finish):
+                        if page["url"] != before_url:
+                            break
+                        self.steps += 1
+                        action_id = uuid4().hex
+                        self.record("workaround_action", decision_id=decision_id, action_id=action_id,
+                                    observation_id=page["observation_id"], action=action.model_dump(mode="json"))
+                        page = await worker.execute(action, decision_id=decision_id, action_id=action_id)
+                        effect = page.get("effect", {})
+                        history.append(HistoryEntry(action, effect.get("visual_change", False),
+                                                    effect.get("visual_cycle", False)))
+                    self.record("workaround_finished", decision_id=decision_id, observation_id=page["observation_id"],
+                                url=page["url"], url_changed=page["url"] != before_url)
+                    investigation_result += " The workaround was attempted on the original page. Inspect the current screenshot."
+                continue
             if isinstance(decision, Act) and remaining == 0:
                 return "step_limit", "The action budget was exhausted.", None
 
@@ -318,6 +368,39 @@ class _Run:
                 visual_change=effect is not None and effect["visual_change"],
                 visual_cycle=effect is not None and effect.get("visual_cycle", False),
             ))
+
+    async def investigate(
+        self, decision: Investigate, page: PageObservation, decision_id: str, time_available: float,
+    ) -> tuple[str, bool]:
+        plan = self.config.investigation
+        assert plan is not None
+        checkpoint = {"checkpoint_url": page["url"], "observation_id": page["observation_id"]}
+        self.record("investigation_started", **checkpoint, decision_id=decision_id,
+                    reason=decision.reason, question=plan.question)
+        workaround = False
+        try:
+            if time_available <= 0:
+                raise ValueError("The run has no time available after reserving time to resume the task.")
+            plan = plan.model_copy(update={"timeout_seconds": min(plan.timeout_seconds, time_available)})
+            report = await evaluate(plan, self.output / "investigation", viewport=self.config.viewport,
+                                    record_input=self.config.record_input)
+            summary = report["summary"]
+            if report["comparison_successes"] == plan.repeats and plan.comparison_waypoint:
+                point = plan.comparison_waypoint
+                summary += (
+                    f" The working comparison started with {plan.setup[-1].model_dump_json()} and passed through "
+                    f"CSS waypoint ({point.x}, {point.y}) before clicking ({plan.finish.x}, {plan.finish.y})."
+                    if plan.setup else
+                    f" The working comparison passed through CSS waypoint ({point.x}, {point.y}) "
+                    f"before clicking ({plan.finish.x}, {plan.finish.y})."
+                )
+                workaround = plan.resume_with_workaround and report["status"] == "verified"
+            self.record("investigation_finished", decision_id=decision_id, status=report["status"],
+                        report="investigation/evaluation.json", summary=summary)
+        except (OSError, ValueError) as error:
+            summary = f"Investigation incomplete: {error}"
+            self.record("investigation_finished", decision_id=decision_id, status="incomplete", summary=summary)
+        return summary, workaround
 
 
 async def run_agent(

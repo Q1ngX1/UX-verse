@@ -1,0 +1,11 @@
+{
+  "question": "With the predictive cone off, does entering through the top of Forest routes' submenu reach Ridge trails?",
+  "target": "http://127.0.0.1:8765/menu-lab.html?prediction=off",
+  "comparison_waypoint": {"x": 320, "y": 207},
+  "resume_with_workaround": true,
+  "setup": [{"type": "hover", "x": 174, "y": 204}],
+  "movement": {"type": "hover_path", "x": 394, "y": 300, "duration_ms": 360},
+  "finish": {"type": "click", "x": 394, "y": 300},
+  "expected_destination": "/route.html?id=redwood-ridge",
+  "repeats": 3
+}

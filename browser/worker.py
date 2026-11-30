@@ -20,7 +20,7 @@ from pydantic import HttpUrl
 from logs import EventSink, RunEvents
 
 from .actions import (
-    MAX_STEPS, Action, Back, CenterReading, Click, FindText, Hover, KeyText, Navigate, PointerAction,
+    MAX_STEPS, Action, Back, CenterReading, Click, FindText, Hover, HoverPath, KeyText, Navigate, PointerAction,
     PressKey, Scroll, Swipe, Tap, TypeText, Wait,
 )
 from .input_devices import (
@@ -410,7 +410,7 @@ class BrowserWorker:
             raise ValueError("Pointer coordinates are outside the viewport.")
         if isinstance(action, Swipe) and (action.end_x >= viewport["width"] or action.end_y >= viewport["height"]):
             raise ValueError("Swipe endpoint is outside the viewport.")
-        if self._touch and isinstance(action, (Click, Hover, Scroll, PressKey)):
+        if self._touch and isinstance(action, (Click, Hover, HoverPath, Scroll, PressKey)):
             raise ActionRejected("Use touch gestures in mobile mode.")
         if not self._touch and isinstance(action, (Tap, Swipe)):
             raise ActionRejected("Touch gestures require mobile mode.")
@@ -429,6 +429,10 @@ class BrowserWorker:
             case Scroll(dx=dx, dy=dy):
                 await self._mouse.wheel(dx, dy)
                 await page.evaluate(_SCROLL_SETTLED)
+            case HoverPath(x=x, y=y, via=via, duration_ms=duration):
+                if via is not None and (via.x >= viewport["width"] or via.y >= viewport["height"]):
+                    raise ValueError("Pointer waypoint is outside the viewport.")
+                await self._mouse.move_path((x, y), (via.x, via.y) if via else None, duration)
             case CenterReading(x=x, y=y):
                 offset = action.vertical_offset(viewport["height"])
                 if not offset:

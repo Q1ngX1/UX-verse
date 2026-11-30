@@ -25,6 +25,12 @@ class Hover(PointerAction):
     type: Literal["hover"] = "hover"
 
 
+class HoverPath(PointerAction):
+    type: Literal["hover_path"] = "hover_path"
+    via: PointerAction | None = None
+    duration_ms: Annotated[int, Field(ge=120, le=1200)] = 360
+
+
 class Tap(PointerAction):
     type: Literal["tap"] = "tap"
 
@@ -83,7 +89,7 @@ class Wait(BrowserAction):
 
 
 Action = Annotated[
-    Navigate | Click | Hover | Tap | Swipe | Scroll | CenterReading | TypeText | Back | PressKey | FindText | Wait,
+    Navigate | Click | Hover | HoverPath | Tap | Swipe | Scroll | CenterReading | TypeText | Back | PressKey | FindText | Wait,
     Field(discriminator="type"),
 ]
 MAX_STEPS = 30

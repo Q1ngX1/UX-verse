@@ -1,0 +1,10 @@
+{
+  "question": "Does a predictive cone keep Forest routes active on the direct path to Ridge trails?",
+  "target": "http://127.0.0.1:8765/menu-lab.html?prediction=off",
+  "comparison_target": "http://127.0.0.1:8765/menu-lab.html?prediction=on",
+  "setup": [{"type": "hover", "x": 174, "y": 204}],
+  "movement": {"type": "hover_path", "x": 394, "y": 300, "duration_ms": 360},
+  "finish": {"type": "click", "x": 394, "y": 300},
+  "expected_destination": "/route.html?id=redwood-ridge",
+  "repeats": 3
+}

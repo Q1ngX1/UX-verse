@@ -21,6 +21,27 @@ uv run --locked python -m http.server 8765 --bind 127.0.0.1 --directory mock
 
 Internal navigation preserves `scenario=issues`. For comparisons, start separate browser sessions from the two entry points and use the same task and viewport. Use sample data for form submissions.
 
+## 次级菜单预测锥 / Submenu predictive cone
+
+- [关闭预测锥 / Cone off](http://127.0.0.1:8765/menu-lab.html?prediction=off)
+- [开启预测锥 / Cone on](http://127.0.0.1:8765/menu-lab.html?prediction=on)
+
+在 1280 × 720 桌面视口下，将鼠标停在 **Forest routes** 中央，再沿直线斜向移到 **Ridge trails**。关闭时，鼠标经过左侧的其他分类会提前切换菜单。开启时，朝子菜单边缘移动的轨迹会保留 **Forest routes**，点击 **Ridge trails** 即可进入 Redwood Ridge 详情。
+
+At a 1280 × 720 desktop viewport, hover over the center of **Forest routes** and move diagonally in a straight line toward **Ridge trails**. With the cone off, crossing another category switches the submenu prematurely. With the cone on, movement toward the submenu edge preserves **Forest routes**, and clicking **Ridge trails** opens the Redwood Ridge detail page.
+
+启动 mock 后，用仓库自带的实验计划重复两组各三次，并保存截图、输入日志和录像。输出需使用一个新目录。
+
+After starting the mock, use the bundled experiment to run each arm three times and save screenshots, input logs, and video. Use a new output directory.
+
+```sh
+uv run --locked python -m agent.evaluator mock/menu-prediction.json runs/menu-prediction --record-input
+```
+
+`menu-workaround.json` 是另一组对照。两组均关闭预测锥，只有对照组先经过子菜单顶端，再进入 **Ridge trails**。可用 `--investigation mock/menu-workaround.json` 将它挂接到从关闭版出发的 Agent 运行。
+
+`menu-workaround.json` is a separate comparison. Both arms disable the cone. The comparison arm enters through the top of the submenu before proceeding to **Ridge trails**. Attach it to an Agent run starting on the cone-off page with `--investigation mock/menu-workaround.json`.
+
 ## 可测试流程 / Test journeys
 
 | 任务 / Task | 正常版预期 / Baseline expectation |

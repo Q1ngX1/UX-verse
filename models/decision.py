@@ -15,10 +15,10 @@ class FlatDecision(BaseModel):
 
     model_config = ConfigDict(extra="forbid", strict=True)
 
-    reason: str
+    reason: str = Field(min_length=1, max_length=500)
     operation: Literal[
         "click", "hover", "scroll", "scroll_down", "scroll_up", "center_reading", "type", "key",
-        "wait", "completed", "gave_up",
+        "wait", "completed", "gave_up", "investigate",
     ]
     x: int = Field(ge=0, le=1000)
     y: int = Field(ge=0, le=1000)
@@ -29,6 +29,8 @@ class FlatDecision(BaseModel):
 
     def decision_json(self, width: int, height: int) -> str:
         point = {"x": round(self.x * (width - 1) / 1000), "y": round(self.y * (height - 1) / 1000)}
+        if self.operation == "investigate":
+            return json.dumps({"type": "investigate", "reason": self.reason})
         if self.operation in {"completed", "gave_up"}:
             decision = {"type": "stop", "outcome": self.operation, "reason": self.reason}
             if self.operation == "completed" and self.text.strip():
@@ -212,6 +214,17 @@ class DecisionAdapter:
         else:
             instructions = _INSTRUCTIONS
         instructions += _READING_POSITION
+        if request.investigation_question is not None:
+            prompt["investigation_question"] = request.investigation_question
+            instructions += (
+                "If an observed interaction blocks progress and matches investigation_question, use investigate "
+                "and describe the observed failure in reason. The original task will resume after the experiment. "
+            )
+        else:
+            instructions += "Do not use investigate when investigation_question is absent. "
+        if request.investigation_result is not None:
+            prompt["investigation_result"] = request.investigation_result
+            instructions += "Use investigation_result to continue the original task or report the remaining blocker. "
         if self.flat_output:
             instructions += (_MOBILE_FLAT if mobile else _FLAT) + _FLAT_READING_POINT
         else:

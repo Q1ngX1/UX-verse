@@ -4,8 +4,14 @@ import unittest
 from functools import partial
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 from playwright.async_api import async_playwright, expect
+
+from agent.engine import AgentConfig, run_agent
+from agent.evaluator import Investigation, evaluate
+from agent.model import ModelReply
+from logs import read_log
 
 SITE = Path(__file__).resolve().parents[1] / "mock"
 
@@ -39,6 +45,80 @@ class MockSiteTest(unittest.IsolatedAsyncioTestCase):
         await page.get_by_label("Your name").fill("Sample Visitor")
         await page.get_by_label("Email").fill("visitor@example.com")
         await page.get_by_label("Message").fill("Please check the route access notes.")
+
+    async def test_predictive_menu_changes_outcome_for_same_path(self):
+        plan = Investigation.model_validate_json((SITE / "menu-prediction.json").read_text(encoding="utf-8"))
+        plan = plan.model_copy(update={
+            "target": type(plan.target)(self.origin + "/menu-lab.html?prediction=off"),
+            "comparison_target": type(plan.target)(self.origin + "/menu-lab.html?prediction=on"),
+        })
+        with TemporaryDirectory() as directory:
+            output = Path(directory) / "evaluation"
+            report = await evaluate(plan, output)
+            self.assertEqual(report["status"], "verified")
+            self.assertEqual((report["baseline_successes"], report["comparison_successes"]), (0, 3))
+            for trial in report["trials"]:
+                self.assertEqual(trial["movement"], plan.movement.model_dump(mode="json"))
+                self.assertTrue((output / trial["folder"] / trial["before_click"]).is_file())
+            self.assertTrue((output / "index.html").is_file())
+
+    async def test_agent_returns_to_original_page_after_investigation(self):
+        plan = Investigation.model_validate_json((SITE / "menu-workaround.json").read_text(encoding="utf-8"))
+        plan = Investigation.model_validate({
+            **plan.model_dump(mode="json"),
+            "target": self.origin + "/menu-lab.html?prediction=off",
+            "repeats": 2,
+        })
+
+        class ScriptedVisitor:
+            async def decide(self, request):
+                if request.investigation_result is not None:
+                    assert "0/2" in request.investigation_result and "2/2" in request.investigation_result
+                    assert len(request.history) == 4
+                    return ModelReply('{"type":"stop","outcome":"completed","reason":"Reached Ridge."}')
+                if len(request.history) == 0:
+                    return ModelReply('{"type":"act","reason":"The menu path missed the target.","action":{"type":"click","x":560,"y":355}}')
+                return ModelReply('{"type":"investigate","reason":"The expected route did not open."}')
+
+        async def inspect(page):
+            self.assertEqual(page.url, self.origin + "/route.html?id=redwood-ridge")
+
+        with TemporaryDirectory() as directory:
+            output = Path(directory) / "agent"
+            config = AgentConfig(target=plan.target, task="Open Ridge trails.", investigation=plan)
+            result = await run_agent(config, ScriptedVisitor(), output, inspect_final=inspect)
+            self.assertEqual((result.status, result.steps), ("completed", 4), result.reason)
+            events = list(read_log(output / "agent.jsonl"))
+            start = next(event for event in events if event.event == "investigation_started")
+            resume = next(event for event in events if event.event == "task_resumed")
+            self.assertEqual(start.checkpoint_url, resume.checkpoint_url)
+            self.assertEqual(resume.after_steps, 1)
+            self.assertEqual(sum(event.event == "workaround_action" for event in events), 3)
+            self.assertTrue((output / "investigation" / "evaluation.json").is_file())
+
+    async def test_agent_resumes_when_investigation_times_out(self):
+        plan = Investigation.model_validate_json((SITE / "menu-workaround.json").read_text(encoding="utf-8"))
+        plan = Investigation.model_validate({
+            **plan.model_dump(mode="json"),
+            "target": self.origin + "/menu-lab.html?prediction=off",
+            "timeout_seconds": 0.001,
+        })
+
+        class ScriptedVisitor:
+            async def decide(self, request):
+                if request.investigation_question:
+                    return ModelReply('{"type":"investigate","reason":"Check the defined interaction problem."}')
+                assert request.investigation_result.startswith("Incomplete.")
+                return ModelReply('{"type":"stop","outcome":"gave_up","reason":"The blocker remains."}')
+
+        with TemporaryDirectory() as directory:
+            output = Path(directory) / "agent"
+            config = AgentConfig(target=plan.target, task="Open Ridge trails.", investigation=plan)
+            result = await run_agent(config, ScriptedVisitor(), output)
+            self.assertEqual((result.status, result.steps), ("gave_up", 0))
+            events = list(read_log(output / "agent.jsonl"))
+            self.assertTrue(any(event.event == "task_resumed" for event in events))
+            self.assertTrue((output / "investigation" / "evaluation.json").is_file())
 
     async def test_baseline_catalog_detail_saved_and_contact(self):
         page = await self.browser.new_page(viewport={"width": 1280, "height": 720})
