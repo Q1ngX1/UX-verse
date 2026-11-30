@@ -27,24 +27,24 @@ class FlatDecision(BaseModel):
     ms: int
     text: str = Field(max_length=1000)
 
-    def decision_json(self, width: int, height: int) -> str:
+    def _decision(self, width: int, height: int) -> dict:
         point = {"x": round(self.x * (width - 1) / 1000), "y": round(self.y * (height - 1) / 1000)}
         if self.operation == "investigate":
-            return json.dumps({"type": "investigate", "reason": self.reason})
+            return {"type": "investigate", "reason": self.reason}
         if self.operation == "look":
-            return json.dumps({"type": "look", "reason": self.reason, "point": point})
+            return {"type": "look", "reason": self.reason, "point": point}
         if self.operation in {"completed", "gave_up"}:
             decision = {"type": "stop", "outcome": self.operation, "reason": self.reason}
             if self.operation == "completed" and self.text.strip():
                 decision["answer"] = self.text.strip()
                 if self.x or self.y:
                     decision["reading_point"] = point
-            return json.dumps(decision)
+            return decision
         if self.operation in {"scroll_down", "scroll_up"}:
             direction = 1 if self.operation == "scroll_down" else -1
-            return json.dumps({"type": "act", "reason": self.reason,
-                               "action": {"type": "scroll", "dx": 0,
-                                          "dy": direction * (min(abs(self.dy), 1000) or 400)}})
+            return {"type": "act", "reason": self.reason, "action": {
+                "type": "scroll", "dx": 0, "dy": direction * (min(abs(self.dy), 1000) or 400),
+            }}
         fields = {"scroll": {"dx", "dy"}, "wait": {"ms"}, "type": {"text"}}
         action = self.model_dump(include=fields.get(self.operation, set()))
         if self.operation == "key":
@@ -55,7 +55,41 @@ class FlatDecision(BaseModel):
             action["end_x"] = round(self.dx * (width - 1) / 1000)
             action["end_y"] = round(self.dy * (height - 1) / 1000)
         action["type"] = self.operation
-        return json.dumps({"type": "act", "reason": self.reason, "action": action})
+        return {"type": "act", "reason": self.reason, "action": action}
+
+    def decision_json(self, width: int, height: int) -> str:
+        return json.dumps(self._decision(width, height))
+
+
+class InteractionFlatDecision(FlatDecision):
+    expected_effect: str = Field(max_length=500)
+    previous_outcome: Literal["as_expected", "no_effect", "unexpected_effect", "uncertain", "not_applicable"]
+    previous_observation: str = Field(max_length=500)
+
+    def _decision(self, width: int, height: int) -> dict:
+        decision = super()._decision(width, height)
+        if decision["type"] == "act" and self.expected_effect.strip():
+            decision["expected_effect"] = self.expected_effect.strip()
+        if self.previous_outcome != "not_applicable" and self.previous_observation.strip():
+            decision["assessment"] = {
+                "outcome": self.previous_outcome, "observation": self.previous_observation.strip(),
+            }
+        return decision
+
+
+class DiscoveryFlatDecision(InteractionFlatDecision):
+    finding_kind: Literal["none", "missing_control", "broken_link", "unexpected_result", "no_effect", "other"]
+    finding_target: str = Field(max_length=120)
+    finding_observation: str = Field(max_length=400)
+
+    def _decision(self, width: int, height: int) -> dict:
+        decision = super()._decision(width, height)
+        if self.finding_kind != "none" and self.finding_target.strip() and self.finding_observation.strip():
+            decision["finding"] = {
+                "kind": self.finding_kind, "target": self.finding_target.strip(),
+                "observation": self.finding_observation.strip(),
+            }
+        return decision
 
 
 class MobileFlatDecision(FlatDecision):
@@ -174,6 +208,24 @@ _FLAT_READING_POINT = (
     "code example, or table that supports your answer. This lets the browser adjust its reading position. "
     "Use x=0 and y=0 when your answer lacks a single visible reading source."
 )
+_INTERACTIONS = (
+    "Before a click, state the visible change you expect in expected_effect. Use an empty string for other operations. "
+    "When two images are attached, the first is before the last click and the second is the current screenshot. "
+    "Compare them with the click's expected_effect in history. In previous_observation name the actual visible result "
+    "in the second image, such as a heading, selected state, or destination. In previous_outcome use as_expected when it "
+    "worked, no_effect when the relevant state stayed the same despite an expected change, "
+    "unexpected_effect for a different visible result, or uncertain if the result cannot be seen. "
+    "Provide this assessment even when you are now stopping or choosing a different action. With only one image, "
+    "use not_applicable and an empty previous_observation. "
+)
+_DISCOVERY = (
+    "Pursue the visitor's goal. If this screenshot or your last interaction provides concrete evidence of friction, "
+    "report it alongside your next decision. Name the visible control or the expected entry in finding_target and "
+    "describe exactly what you saw in finding_observation. Use missing_control, broken_link, unexpected_result, "
+    "no_effect, or other. If you lack concrete evidence, use finding_kind none and leave both strings empty. "
+    "Report absence only in a visible region that you inspected. Avoid repeating the same finding, and keep each "
+    "explanation to one short sentence. Keep trying a different visible route when you encounter friction. "
+)
 
 
 @dataclass(frozen=True)
@@ -198,7 +250,10 @@ class DecisionAdapter:
                 if isinstance(entry.action, Swipe):
                     action["end_x"] = round(entry.action.end_x * 1000 / max(1, observation.width - 1))
                     action["end_y"] = round(entry.action.end_y * 1000 / max(1, observation.height - 1))
-            history.append({"action": action, "visual_change": entry.visual_change, "visual_cycle": entry.visual_cycle})
+            record = {"action": action, "visual_change": entry.visual_change, "visual_cycle": entry.visual_cycle}
+            if request.assess_interactions and entry.expected_effect is not None:
+                record["expected_effect"] = entry.expected_effect
+            history.append(record)
         prompt = {
             "task": request.task,
             "persona": request.persona,
@@ -206,6 +261,10 @@ class DecisionAdapter:
             "history": history,
             "retry_feedback": request.retry_feedback,
         }
+        media = (ImageInput(observation.screenshot_png),)
+        if request.previous_click_screenshot is not None:
+            media = (ImageInput(request.previous_click_screenshot), *media)
+            prompt["images_in_order"] = ["before the previous click", "current view"]
         if not self.flat_output:
             prompt["viewport"] = {"width": observation.width, "height": observation.height}
         mobile = request.device == "mobile"
@@ -254,7 +313,21 @@ class DecisionAdapter:
             instructions += _MOBILE_FLAT if mobile else _FLAT
             if request.attention_looks is None:
                 instructions += _FLAT_READING_POINT
+            if request.assess_interactions:
+                instructions += " " + _INTERACTIONS
+            if request.discover_issues:
+                instructions += " " + _DISCOVERY
         else:
+            if request.assess_interactions:
+                instructions += (
+                    "For a click provide expected_effect. After a click, compare it with the current image "
+                    "and give the previous click's outcome and observed effect in assessment. "
+                )
+            if request.discover_issues:
+                instructions += (
+                    "If the screenshot or the previous interaction shows concrete friction, include a finding "
+                    "with its kind, target, and visible observation alongside the next decision. "
+                )
             schema = DEVICE_DECISIONS[request.device].json_schema()
             instructions += _NESTED + json.dumps(schema, separators=(",", ":"))
         if request.attention_looks is not None:
@@ -264,22 +337,26 @@ class DecisionAdapter:
                 "Reading plain text requires no browser action. "
             ) + instructions
         schema_options = {}
-        if self.flat_output and request.attention_looks == 0:
-            schema = FLAT_DECISIONS[request.device].model_json_schema()
-            operations = schema["properties"]["operation"]["enum"]
-            operations.remove("look")
-            operations.remove("center_reading")
+        flat = InteractionFlatDecision if request.assess_interactions else FLAT_DECISIONS[request.device]
+        if request.discover_issues:
+            flat = DiscoveryFlatDecision
+        if self.flat_output and (request.discover_issues or request.assess_interactions or request.attention_looks == 0):
+            schema = flat.model_json_schema()
+            if request.attention_looks == 0:
+                operations = schema["properties"]["operation"]["enum"]
+                operations.remove("look")
+                operations.remove("center_reading")
             schema_options["response_schema"] = schema
         result = await self.provider.complete_json(
             self.model_id, instructions=instructions,
             prompt=json.dumps(prompt, ensure_ascii=False),
-            media=(ImageInput(observation.screenshot_png),),
+            media=media,
             **schema_options,
         )
         decision_json = result.text
         if self.flat_output:
             try:
-                decision_json = FLAT_DECISIONS[request.device].model_validate_json(result.text).decision_json(
+                decision_json = flat.model_validate_json(result.text).decision_json(
                     observation.width, observation.height,
                 )
             except ValidationError:

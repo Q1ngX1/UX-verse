@@ -15,7 +15,7 @@ from browser.actions import MAX_STEPS, CenterReading, Click, Navigate, PointerAc
 from browser.input_devices import REACTION_TIME_MS, ContinuousPointerMode, Device
 from browser.touch_motion import TouchMotion
 from browser.viewport import Viewport
-from browser.worker import RUN_TIMEOUT, ActionEffect, BrowserWorker, PageObservation, browser_worker, origin
+from browser.worker import RUN_TIMEOUT, ActionEffect, ActionInspector, BrowserWorker, PageObservation, browser_worker, origin
 from logs import EventSink, RunEvents
 from logs.provenance import capture_environment
 from logs.report import write_report
@@ -65,11 +65,15 @@ class AgentConfig(BaseModel):
     touch_seed: int = 0
     investigation: Investigation | None = None
     attention: AttentionMode = "off"
+    assess_interactions: bool = False
+    discover_issues: bool = False
 
     @model_validator(mode="after")
     def require_task_for_task_mode(self) -> "AgentConfig":
         if self.mode == "task" and self.task is None:
             raise ValueError("Task mode requires a task.")
+        if (self.assess_interactions or self.discover_issues) and self.device != "desktop":
+            raise ValueError("Interaction assessment currently requires a desktop run.")
         if self.investigation is not None and (
             self.device != "desktop" or origin(str(self.target)) != origin(str(self.investigation.target))
         ):
@@ -169,6 +173,7 @@ class _Run:
 
     async def decide(
         self, request: DecisionRequest, page: PageObservation, *, decision_id: str, action_id: str,
+        previous_click_id: str | None = None,
     ) -> Decision:
         for attempt in (1, 2):
             self.model_calls += 1
@@ -206,6 +211,8 @@ class _Run:
                     fields["model_id"] = reply.model_id
                 try:
                     decision = DEVICE_DECISIONS[request.device].validate_json(reply.decision_json)
+                    assessment = decision.assessment
+                    finding = decision.finding
                     decision = _position_before_answer(decision, request)
                     if isinstance(decision, Investigate):
                         if request.investigation_question is None:
@@ -217,6 +224,9 @@ class _Run:
                             raise ValueError("The focus point must be inside the viewport.")
                     elif isinstance(decision, Act):
                         action = decision.action
+                        if (request.assess_interactions and request.steps_remaining and isinstance(action, Click)
+                                and decision.expected_effect is None):
+                            raise ValueError("Before clicking, state the visible result you expect in expected_effect.")
                         width, height = request.observation.width, request.observation.height
                         if isinstance(action, PointerAction) and (action.x >= width or action.y >= height):
                             raise ValueError("Pointer coordinates must be inside the screenshot.")
@@ -241,6 +251,12 @@ class _Run:
                     self.record("invalid_decision", **fields, error=type(error).__name__, usage=usage)
                     feedback = str(error)
                 else:
+                    if request.discover_issues and finding is not None:
+                        self.record("ux_finding", **fields, action_id=previous_click_id,
+                                    finding=finding.model_dump(mode="json"))
+                    if request.assess_interactions and previous_click_id is not None and assessment is not None:
+                        self.record("interaction_assessed", **fields, action_id=previous_click_id,
+                                    assessment=assessment.model_dump(mode="json"))
                     adjustment = _position_after_edge_activation(decision, request, page.get("effect"))
                     if adjustment is not None:
                         self.record("action_adjusted", **fields, action_id=action_id,
@@ -284,6 +300,8 @@ class _Run:
         investigation_result = None
         look_point = None
         looks_since_action = 0
+        previous_click_id = None
+        previous_click_screenshot = None
         while True:
             observed_at = perf_counter()
             remaining = self.config.max_steps - self.steps
@@ -310,6 +328,9 @@ class _Run:
                 investigation_question=plan.question if can_investigate and plan is not None else None,
                 investigation_result=investigation_result,
                 attention_looks=looks_remaining,
+                assess_interactions=self.config.assess_interactions,
+                previous_click_screenshot=previous_click_screenshot,
+                discover_issues=self.config.discover_issues,
             )
             decision_id, action_id = uuid4().hex, uuid4().hex
             if (can_investigate and plan is not None and page["url"] == str(plan.target)
@@ -325,7 +346,8 @@ class _Run:
                         regions=[asdict(region) for region in focus.regions], new_words=focus.words,
                         looks_remaining=looks_remaining,
                     )
-                decision = await self.decide(request, page, decision_id=decision_id, action_id=action_id)
+                decision = await self.decide(request, page, decision_id=decision_id, action_id=action_id,
+                                             previous_click_id=previous_click_id)
             if isinstance(decision, Investigate):
                 reserve = min(self.config.model_timeout_seconds + 2, self.config.timeout_seconds / 3)
                 investigation_result, workaround = await self.investigate(
@@ -337,6 +359,8 @@ class _Run:
                             observation_id=page["observation_id"], after_steps=self.steps)
                 if (workaround and plan is not None and page["url"] == str(plan.target)
                         and remaining >= len(plan.setup) + 2):
+                    previous_click_id = None
+                    previous_click_screenshot = None
                     path = plan.movement.model_copy(update={"via": plan.comparison_waypoint})
                     before_url = page["url"]
                     for action in (*plan.setup, path, plan.finish):
@@ -409,15 +433,22 @@ class _Run:
                         added_wait_ms=added_wait_ms)
             self.steps += 1
             looks_since_action = 0
+            if self.config.assess_interactions and isinstance(decision.action, Click):
+                self.record("interaction_expected", action_id=action_id, decision_id=decision_id,
+                            observation_id=page["observation_id"], expected_effect=decision.expected_effect)
             page = await worker.execute(
                 decision.action, action_id=action_id, decision_id=decision_id, recover_rejection=True,
             )
             refreshed_after_idle = False
             effect = page.get("effect")
+            previous_click_id = (action_id if self.config.assess_interactions and isinstance(decision.action, Click)
+                                 and effect is not None and "rejected" not in effect else None)
+            previous_click_screenshot = observation.screenshot_png if previous_click_id else None
             history.append(HistoryEntry(
                 decision.action,
                 visual_change=effect is not None and effect["visual_change"],
                 visual_cycle=effect is not None and effect.get("visual_cycle", False),
+                expected_effect=decision.expected_effect if self.config.assess_interactions else None,
             ))
 
     async def investigate(
@@ -457,6 +488,8 @@ class _Run:
 async def run_agent(
     config: AgentConfig, model: ExplorerModel, output: Path, *, headed: bool = False,
     inspect_final: Callable[[Page], Awaitable[None]] | None = None,
+    inspect_action: ActionInspector | None = None,
+    initialize_page: Callable[[Page], Awaitable[None]] | None = None,
     model_metadata: dict[str, str | int | bool] | None = None,
 ) -> AgentResult:
     """Run one Explorer in its own browser session and write the decision and browser logs."""
@@ -470,6 +503,8 @@ async def run_agent(
         pointer_mode=config.pointer_mode, human_input=True, viewport=config.viewport, device=config.device,
         touch_motion=config.touch_motion, touch_seed=config.touch_seed,
         reading_layout=config.attention == "scan",
+        inspect_action=inspect_action,
+        initialize_page=initialize_page,
     ) as worker:
         with events.open_log(output / "agent.jsonl", source="agent") as emit:
             run = _Run(config, model, output, emit)
