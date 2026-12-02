@@ -1,6 +1,7 @@
 param(
-    [int]$Port = 8081,
-    [ValidateRange(0, 99)][int]$GpuLayers = 99
+    [ValidateRange(1, 65535)][int]$Port = 8081,
+    [ValidateRange(0, 99)][int]$GpuLayers = 99,
+    [switch]$PrintCommand
 )
 $ErrorActionPreference = 'Stop'
 $projectRoot = Split-Path -Parent $PSScriptRoot
@@ -13,8 +14,16 @@ foreach ($requiredPath in @($runtimePath, $weightsPath, $visionPath)) {
         throw "Missing $requiredPath. Run python tools/setup_local_model.py first."
     }
 }
-& $runtimePath --model $weightsPath --mmproj $visionPath --host 127.0.0.1 --port $Port `
-    --alias qwen3-vl-8b-local --ctx-size 8192 --parallel 1 --n-gpu-layers $GpuLayers `
-    --batch-size 512 --ubatch-size 128 --flash-attn on --jinja --no-webui `
-    --image-min-tokens 1024 --image-max-tokens 2048 --cors-origins localhost
+$serverArgs = @(
+    '--model', $weightsPath, '--mmproj', $visionPath, '--host', '127.0.0.1', '--port', "$Port",
+    '--alias', 'qwen3-vl-8b-local', '--ctx-size', '8192', '--parallel', '1', '--n-gpu-layers', "$GpuLayers",
+    '--batch-size', '512', '--ubatch-size', '128', '--flash-attn', 'on', '--jinja', '--no-webui',
+    '--image-min-tokens', '1024', '--image-max-tokens', '2048', '--cors-origins', 'localhost'
+)
+if ($PrintCommand) {
+    [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+    ConvertTo-Json -InputObject (@($runtimePath) + $serverArgs) -Compress
+    return
+}
+& $runtimePath @serverArgs
 exit $LASTEXITCODE

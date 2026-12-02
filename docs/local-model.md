@@ -20,20 +20,19 @@ Run these commands in PowerShell from the repository root. Downloads support res
 uv sync --locked
 uv run --locked playwright install chromium
 uv run --locked python tools/setup_local_model.py
-powershell -ExecutionPolicy Bypass -File tools/start_local_model.ps1
 ```
 
-模型服务监听 `http://127.0.0.1:8081`，使用单个 8192-token 上下文、GPU 卸载和 1024–2048 个图像 token。在另一个终端启动 mock：
+本地模型 CLI 和 benchmark 会按需在临时回环端口启动 Qwen3-VL，等待加载完成，并在本次运行结束时关闭模型服务。模型使用单个 8192-token 上下文、GPU 卸载和 1024–2048 个图像 token。单独运行 CLI 示例时，先在另一个终端启动 mock。
 
-The model server listens at `http://127.0.0.1:8081`, with one 8192-token context, GPU offload, and 1024–2048 image tokens. Start the mock site in another terminal:
+The local model CLI and benchmark start Qwen3-VL on a temporary loopback port, wait for it to load, and shut it down when the run ends. The model uses one 8192-token context, GPU offload, and 1024–2048 image tokens. For the standalone CLI example, first start the mock site in another terminal.
 
 ```powershell
 uv run --locked python -m http.server 8765 --bind 127.0.0.1 --directory mock
 ```
 
-显存余量不足时，可以给启动脚本传入 `-GpuLayers 22` 等较低值。若推理较慢，可在 Agent CLI 中用 `--run-timeout 180 --model-timeout 45` 调整预算。
+需要直接调试 API 或降低显存用量时，可在终端运行 `powershell -ExecutionPolicy RemoteSigned -File tools/start_local_model.ps1 -GpuLayers 22`，再在 CLI 或 benchmark 中传入 `--base-url http://127.0.0.1:8081/v1`。这个手动服务由启动它的终端管理，用完按 Ctrl+C。若推理较慢，可在 Agent CLI 中用 `--run-timeout 180 --model-timeout 45` 调整预算。
 
-If free VRAM is limited, pass a lower value such as `-GpuLayers 22` to the startup script. For slower inference, adjust the Agent CLI budgets with `--run-timeout 180 --model-timeout 45`.
+For direct API debugging or lower VRAM usage, run `powershell -ExecutionPolicy RemoteSigned -File tools/start_local_model.ps1 -GpuLayers 22` in a terminal and pass `--base-url http://127.0.0.1:8081/v1` to the CLI or benchmark. The terminal owns this manual service. Press Ctrl+C when finished. For slower inference, adjust the Agent CLI budgets with `--run-timeout 180 --model-timeout 45`.
 
 ## 自主探索 / Autonomous exploration
 
@@ -43,7 +42,7 @@ The `local` provider calls the local `/v1/chat/completions` endpoint without an 
 
 ```powershell
 uv run --locked python -m agent http://127.0.0.1:8765/ `
-  --provider local --base-url http://127.0.0.1:8081/v1 `
+  --provider local `
   --model qwen3-vl-8b-local --structured-output `
   --task "Starting at Waymark's homepage, use the route directory to find and open the route named exactly Fern Creek Loop. On its detail page, read the first sentence under Parking & access. As soon as that sentence is visible, stop and report where to park in your reason." `
   --persona "First-time visitor checking trailhead parking" `
@@ -54,9 +53,9 @@ uv run --locked python -m agent http://127.0.0.1:8765/ `
 
 The overall runtime budget remains 90 seconds. Slower machines may exhaust it; distinguish timeouts, model abandonment, and actual task completion. `completed` is the model’s own claim, so verify the target page and answer against the final screenshot. A single task does not establish overall exploration quality.
 
-运行产物位于 CLI 打印的 `runs/agent-*` 目录：`agent.jsonl` 保存模型决策与 token 用量，`actions.jsonl` 保存实际操作，`screenshots/` 保存每步截图，`trace.zip` 保存浏览器轨迹。结束后在两个服务终端使用 Ctrl+C，释放显存和端口；模型文件可复用。
+运行产物位于 CLI 打印的 `runs/agent-*` 目录。`agent.jsonl` 保存模型决策与 token 用量，`actions.jsonl` 保存实际操作，`screenshots/` 保存每步截图，`trace.zip` 保存浏览器轨迹。CLI 或 benchmark 退出时会关闭它启动的模型进程。下载的模型文件可复用。
 
-Outputs are stored in the `runs/agent-*` directory printed by the CLI: `agent.jsonl` contains decisions and token usage, `actions.jsonl` contains executed actions, `screenshots/` contains step images, and `trace.zip` contains the browser trace. Stop both services with Ctrl+C to release VRAM and ports; downloaded files remain reusable.
+Outputs are stored in the `runs/agent-*` directory printed by the CLI. `agent.jsonl` contains decisions and token usage, `actions.jsonl` contains executed actions, `screenshots/` contains step images, and `trace.zip` contains the browser trace. The CLI or benchmark shuts down the model process it started when it exits. Downloaded weights remain reusable.
 
 ## 2026-11-21 修复前实测 / Pre-fix tests on 2026-11-21
 

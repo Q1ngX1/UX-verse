@@ -28,6 +28,7 @@ from logs import read_log
 from logs.report import write_report
 from models.decision import FLAT_DECISIONS, DecisionAdapter
 from models.local import LocalProvider
+from models.local_runtime import BUNDLED_MODEL, local_endpoint
 
 
 @dataclass(frozen=True)
@@ -213,8 +214,8 @@ def main() -> None:
     parser.add_argument("--record-input", action="store_true", help="Record live browser video and input events")
     parser.add_argument("--pointer-mode", choices=get_args(ContinuousPointerMode), default="continuous")
     parser.add_argument("--device", choices=("desktop", "mobile"), default="desktop")
-    parser.add_argument("--model", default="qwen3-vl-8b-local")
-    parser.add_argument("--base-url", default="http://127.0.0.1:8081/v1")
+    parser.add_argument("--model", default=BUNDLED_MODEL)
+    parser.add_argument("--base-url", help="Use an existing local /v1 endpoint instead of launching the bundled model")
     add_viewport_argument(parser)
     add_touch_motion_arguments(parser)
     args = parser.parse_args()
@@ -227,7 +228,8 @@ def main() -> None:
     output.mkdir(parents=True)
     print(f"Output: {output}", flush=True)
     handler = partial(MockHandler, directory=root / "mock")
-    with ThreadingHTTPServer(("127.0.0.1", 0), handler) as server:
+    with local_endpoint(args.base_url, args.model) as base_url, ThreadingHTTPServer(("127.0.0.1", 0), handler) as server:
+        args.base_url = base_url
         thread = Thread(target=server.serve_forever, daemon=True)
         thread.start()
         try:
