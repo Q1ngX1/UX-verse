@@ -2,6 +2,7 @@ import argparse
 import asyncio
 import json
 import os
+from contextlib import nullcontext
 from dataclasses import asdict
 from datetime import UTC, datetime
 from pathlib import Path
@@ -17,6 +18,7 @@ from browser.viewport import add_viewport_argument
 from browser.worker import RUN_TIMEOUT
 from models.decision import FLAT_DECISIONS, DecisionAdapter
 from models.local import LocalProvider
+from models.local_runtime import local_endpoint
 from models.responses import ResponsesProvider
 
 from .attention import ATTENTION_MODES
@@ -48,7 +50,7 @@ def main(argv: list[str] | None = None, *, api_key: str | None = None) -> int:
     parser.add_argument("--mode", choices=("task", "explore"), default="task")
     parser.add_argument("--device", choices=("desktop", "mobile"), default="desktop")
     parser.add_argument("--provider", choices=("openrouter", "openai", "local"), default="openrouter")
-    parser.add_argument("--base-url", default="http://127.0.0.1:8081/v1", help="Local model's loopback /v1 URL")
+    parser.add_argument("--base-url", help="Use an existing local /v1 endpoint instead of launching the bundled model")
     parser.add_argument("--model", default=os.getenv("UX_VERSE_DECISION_MODEL"), help="Vision model ID")
     parser.add_argument("--persona", help="Visitor profile or behavioral context")
     parser.add_argument("--max-steps", type=int, default=6, help="Maximum actions after initial navigation")
@@ -92,7 +94,10 @@ def main(argv: list[str] | None = None, *, api_key: str | None = None) -> int:
             investigation=(Investigation.model_validate_json(args.investigation.read_text(encoding="utf-8"))
                            if args.investigation else None),
         )
-        result = asyncio.run(_run(args, config, output, api_key))
+        endpoint = local_endpoint(args.base_url, args.model) if args.provider == "local" else nullcontext()
+        with endpoint as base_url:
+            args.base_url = base_url
+            result = asyncio.run(_run(args, config, output, api_key))
     except (BrowserError, OSError, ValueError) as error:
         parser.exit(1, f"{error}\n")
     print(json.dumps({"output": str(output.resolve()), **asdict(result)}, ensure_ascii=False))
