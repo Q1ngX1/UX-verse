@@ -5,6 +5,7 @@ import asyncio
 import json
 import re
 from collections import Counter
+from collections.abc import Awaitable, Callable
 from dataclasses import asdict, dataclass
 from datetime import UTC, datetime
 from functools import partial
@@ -182,10 +183,12 @@ def matches(claim: dict, opportunity: dict) -> bool:
     kind = claim["kind"]
     if opportunity["issue"] == "W01":
         saved = r"\b(saved|shortlist|bookmarks?)\b"
+        label = rf"['\"]?{saved}['\"]?"
         region = r"\b(nav(?:igation)?|header|menu|top bar)\b"
         absence = (rf"\b(?:no|without|missing|lacks?|unable to find|can(?:not|'t) (?:see|find)|"
                    rf"could(?: not|n't) find|does(?: not|n't) (?:show|include|have)|(?:do not|don't) see) "
-                   rf"(?:(?:a|any|the|visible) )?{saved}|{saved}(?: (?:link|entry|tab|button|option))?"
+                   rf"(?:(?:a|any|the|visible) ){{0,2}}(?:(?:link|entry|tab|button|option) (?:labeled|named|called) )?"
+                   rf"{label}|{label}(?: (?:link|entry|tab|button|option))?"
                    rf" (?:is |was )?(?:missing|absent|hidden|not (?:visible|present|available|listed|shown|displayed|in))\b")
         return (kind == "missing_control" and bool(re.search(saved + "|" + region, target))
                 and bool(re.search(region, f"{target} {observed}")) and bool(re.search(absence, observed))
@@ -232,7 +235,8 @@ def score(run_dir: Path, task: Task | None = None, result: dict | None = None) -
         inspection = row.get("inspection") or {}
         step = {"step": row.get("step", 0), "action_id": row.get("action_id"),
                 "action": row.get("action", {"type": "observe"}),
-                "page": inspection.get("coverage", {}).get("page", ""), "screenshot": screenshots[view]}
+                "page": inspection.get("coverage", {}).get("page", ""), "screenshot": screenshots[view],
+                "before_screenshot": screenshots.get(row.get("before_observation_id"))}
         # Initial navigation URLs contain the fixture flag and an ephemeral port.
         if step["action"]["type"] == "navigate":
             step["action"] = {"type": "navigate", "page": step["page"]}
@@ -379,6 +383,20 @@ def summarize(rows: list[dict], cohorts: list[str]) -> dict:
     return summary
 
 
+async def collect_trial(
+    config: AgentConfig, model: DecisionAdapter, output: Path, task: Task, *, max_output_tokens: int,
+    initialize_page: Callable[[Page], Awaitable[None]] | None = None,
+) -> dict:
+    inspection = WaymarkInspection(task)
+    result = asdict(await run_agent(
+        config, model, output, inspect_action=inspection.inspect, inspect_observation=inspection.inspect_observation,
+        initialize_page=initialize_page,
+        model_metadata={"provider": "local", "requested_id": model.model_id, "max_output_tokens": max_output_tokens,
+                        "structured_output": True},
+    ))
+    return {**score(output, task, result), "result": result}
+
+
 async def run(args: argparse.Namespace, origin: str, output: Path, tasks: tuple[Task, ...]) -> None:
     cohorts = ["generic", "personas"] if args.compare_personas else ["generic"]
     positions = tuple(PERSONAS) if args.compare_personas else ("generic",)
@@ -396,7 +414,6 @@ async def run(args: argparse.Namespace, origin: str, output: Path, tasks: tuple[
         model = DecisionAdapter(provider, args.model, flat_output=True)
         for repeat in range(1, args.repeats + 1):
             for task in tasks:
-                inspection = WaymarkInspection(task)
                 for variant in ("normal", "issues"):
                     for position, role in enumerate(positions, 1):
                         order = cohorts if (repeat + position) % 2 == 0 else list(reversed(cohorts))
@@ -408,17 +425,13 @@ async def run(args: argparse.Namespace, origin: str, output: Path, tasks: tuple[
                             path = output / folder
                             try:
                                 target = f"{origin}{task.start}" + ("?scenario=issues" if variant == "issues" else "")
-                                result = asdict(await run_agent(
+                                row.update(await collect_trial(
                                     AgentConfig(target=target, task=task.goal, persona=PERSONAS.get(persona, BASELINE),
                                                 max_steps=args.steps, timeout_seconds=args.run_timeout,
                                                 model_timeout_seconds=45, assess_interactions=True, discover_issues=True),
-                                    model, path, inspect_action=inspection.inspect,
-                                    inspect_observation=inspection.inspect_observation,
+                                    model, path, task, max_output_tokens=args.max_output_tokens,
                                     initialize_page=partial(seed_saved_hike, origin=origin) if task.issue == "W01" else None,
-                                    model_metadata={"provider": "local", "requested_id": args.model,
-                                                    "max_output_tokens": args.max_output_tokens, "structured_output": True},
                                 ))
-                                row.update(score(path, task, result), result=result)
                                 write_report(path, {"discovery": row})
                             except (BrowserError, OSError, ValueError) as error:
                                 row.update(issue_status="setup_error", error=str(error) or type(error).__name__)
