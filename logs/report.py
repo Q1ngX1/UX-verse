@@ -226,6 +226,7 @@ def _attention(root: Path, events: list[dict]) -> str:
 UX_VERDICTS = {
     "confirmed": "确认发现", "missed": "触发但未识别", "passed": "正常交互通过",
     "false_positive": "误报", "unresolved": "结果待核验", "not_triggered": "未触发", "error": "运行错误",
+    "assessment_missing": "缺少 Agent 评估",
 }
 
 DISCOVERY_STATES = {
@@ -237,10 +238,12 @@ DISCOVERY_STATES = {
 
 def _discovery_trial(root: Path, trial: dict) -> str:
     check = trial["task_check"]
+    answer_states = {"matched": "匹配", "contradicted": "与预期事实矛盾",
+                     "missing": "缺少回答", "unverified": "答案待核验"}
     items = _table({
         "任务独立验收": "通过" if check["passed"] else "未通过",
         "看到信息来源": "是" if check["source_seen"] else "否",
-        "答案匹配": "是" if check["answer_matches"] else "否",
+        "答案核验": answer_states.get(check.get("answer_status"), "匹配" if check["answer_matches"] else "未匹配"),
         "预置问题状态": DISCOVERY_STATES[trial["issue_status"]],
         "到达页面": " · ".join(trial["coverage"]["pages"]),
         "观察状态": " · ".join(trial["coverage"]["states"]),
@@ -433,6 +436,7 @@ def write_ux_benchmark_report(root: Path, manifest: dict) -> Path:
             ", ".join(row["exposed_issues"]) or "—",
             f'{row["issue_runs_confirmed"]}/{row["issue_runs_triggered"]}',
             f'{row["normal_runs_with_false_positives"]}/{row["normal_runs_checked"]}',
+            row.get("runs_with_missing_assessment", 0), row.get("runs_with_unresolved_assessment", 0),
             row["not_triggered"], row["unverified_claims"], row["runtime_failures"],
             row["browser_actions"], row["model_calls"],
         )
@@ -462,7 +466,8 @@ th {{ font-size: .9rem; background: #f4f7fa; }} a {{ color: #125696; }}
 <p>已记录 {len(manifest["runs"])} / {manifest["planned_runs"]} 轮。模型 {_e(manifest["model"])} · 每轮最多 {manifest["max_steps"]} 步。</p>
 <section><h2>分组结果</h2>
 <div class="table"><table><thead><tr><th>分组</th><th>轮次</th><th>有效发现（去重）</th><th>触发的问题</th>
-<th>识别／触发轮次</th><th>误报／正常核验轮次</th><th>未触发</th><th>未核验观察</th><th>运行失败</th><th>实际操作</th><th>模型调用</th>
+<th>识别／触发轮次</th><th>误报／正常评估轮次</th><th>缺少评估</th><th>待核验</th><th>未触发</th>
+<th>未核验观察</th><th>运行失败</th><th>实际操作</th><th>模型调用</th>
 </tr></thead><tbody>{''.join(summary_rows)}</tbody></table></div></section>
 <section><h2>运行证据</h2><div class="table"><table><thead><tr><th>用例</th><th>版本</th><th>分组</th><th>访客</th>
 <th>重复</th><th>核验</th><th>任务状态</th><th>报告</th></tr></thead><tbody>{''.join(trials)}</tbody></table></div></section>

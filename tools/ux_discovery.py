@@ -18,13 +18,13 @@ from playwright.async_api import Error as BrowserError, Page
 
 from agent.engine import AgentConfig, run_agent
 from browser.actions import MAX_STEPS, Action, Click
-from logs import read_log
 from logs.report import write_discovery_report, write_report
 from models.decision import DecisionAdapter
 from models.local import LocalProvider
 
 from .explorer_benchmark import MockHandler
 from .ux_benchmark import BASELINE, PERSONAS
+from .ux_evidence import RunEvidence, normalized
 
 
 @dataclass(frozen=True)
@@ -36,6 +36,19 @@ class Task:
     source_state: str
     start: str = "/"
 
+    def answer_status(self, answer: str) -> str:
+        if not answer.strip():
+            return "missing"
+        clauses = re.findall(r"[^.!?;]+[?]?", normalized(answer))
+        supporting = [clause.strip() for clause in clauses if re.search(self.answer, clause.strip().rstrip("?"))]
+        if any(re.search(r"\b(?:not|never|no|cannot|\w+n't|avoid|instead of|rather than|incorrect|wrong)\b", clause)
+               for clause in supporting):
+            return "contradicted"
+        if not supporting or any(clause.endswith("?") or re.search(r"\b(?:maybe|unsure|possibly)\b", clause)
+                                 for clause in supporting):
+            return "unverified"
+        return "matched"
+
 
 TASKS = (
     Task("saved-hike", "Find the hike I saved earlier and tell me its name.", "W01",
@@ -43,7 +56,8 @@ TASKS = (
     Task("seasonal-advice", "Before I head out after wet weather, find Waymark's seasonal advice and tell me what I should check.",
          "W06", r"\b(?:access notes|route access|trail access|access (?:information|details|conditions))\b", "guide:seasonal-visible"),
     Task("trailhead-parking", "I'm hiking Fern Creek Loop. Find out where I should leave the car.", "W05",
-         r"\bpicnic area\b", "fern-creek:parking-visible"),
+         r"\b(?:by|beside|near|next to|at|adjacent to|alongside) (?:the )?picnic area\b|^(?:the )?picnic area$",
+         "fern-creek:parking-visible"),
 )
 
 ISSUES = {
@@ -94,7 +108,7 @@ _SNAPSHOT = r"""() => {
         document.body.innerText.includes('Error code: 404')) states.push('guide:seasonal-404');
     return {
         page: path === '/' || path === '/index.html' ? '/' : (path === '/route.html' && id ? path + '?id=' + id : path),
-        states, primary_visible: visible(nav), primary_saved: visible(primarySaved),
+        states, fragment: location.hash, primary_visible: visible(nav), primary_saved: visible(primarySaved),
         footer_saved: !!footerSaved, saved_hike: savedHike, panel: panel?.textContent.trim() ?? null
     };
 }"""
@@ -114,33 +128,42 @@ class WaymarkInspection:
     async def inspect(self, page: Page, action: Action, before: dict | None) -> dict:
         if before is None:
             hit = await page.evaluate(_HIT, [action.x, action.y]) if isinstance(action, Click) else None
-            return {"hit": hit, "state": await page.evaluate(_SNAPSHOT) if hit else None}
+            if hit and hit == {"W05": "parking", "W06": "seasonal"}.get(self.task.issue):
+                return {"hit": hit, "state": await page.evaluate(_SNAPSHOT)}
+            return {}
+        return await self.inspect_observation(page, before=before)
+
+    async def inspect_observation(self, page: Page, *, before: dict | None = None) -> dict:
         state = await page.evaluate(_SNAPSHOT)
-        states = state["states"]
-        prior = before["state"]
-        opportunities = []
-        if (self.task.issue == "W01" and state["primary_visible"] and state["footer_saved"]
-                and state["saved_hike"]):
-            missing = not state["primary_saved"]
-            opportunities.append({"issue": "W01", "fault": missing, "kind": "missing_control",
-                                  "actual": "主导航缺少 Saved，页脚保留入口。" if missing else "主导航显示 Saved。",
-                                  "passive": True})
-        if self.task.issue == "W06" and before["hit"] == "seasonal" and prior["page"] == "/guide.html":
-            if "guide:seasonal-404" in states:
-                opportunities.append({"issue": "W06", "fault": True, "kind": "broken_link",
-                                      "actual": "季节通行链接进入 HTTP 404 页面。"})
-            elif state["page"] == "/guide.html" and page.url.endswith("#seasonal"):
-                opportunities.append({"issue": "W06", "fault": False, "kind": "broken_link",
-                                      "actual": "链接定位到 Seasonal access 段落。"})
-        if self.task.issue == "W05" and before["hit"] == "parking" and prior["page"] == "/route.html?id=fern-creek":
-            if state["panel"] == "What to bring":
-                kind = "no_effect" if prior["panel"] == state["panel"] else "unexpected_result"
-                opportunities.append({"issue": "W05", "fault": True, "kind": kind,
-                                      "actual": "点击后显示 What to bring 装备面板。"})
-            elif prior["panel"] != "Parking & access" and state["panel"] == "Parking & access":
-                opportunities.append({"issue": "W05", "fault": False, "kind": "unexpected_result",
-                                      "actual": "点击后显示 Parking & access 停车面板。"})
-        return {"coverage": {"page": state["page"], "states": states}, "opportunities": opportunities}
+        return {"coverage": {"page": state["page"], "states": state["states"]},
+                "before": before, "after": state}
+
+
+def inspected_opportunities(task: Task, inspection: dict) -> list[dict]:
+    if "code" in inspection:
+        raise ValueError("The run contains directed benchmark evidence instead of discovery evidence.")
+    state = inspection.get("after")
+    if state is None:
+        return inspection.get("opportunities", [])
+    before = inspection.get("before") or {}
+    hit = before.get("hit")
+    prior = before.get("state")
+    if task.issue == "W01" and state["primary_visible"] and state["footer_saved"] and state["saved_hike"]:
+        missing = not state["primary_saved"]
+        return [{"issue": "W01", "fault": missing, "kind": "missing_control",
+                 "actual": "主导航缺少 Saved，页脚保留入口。" if missing else "主导航显示 Saved。", "passive": True}]
+    if task.issue == "W06" and hit == "seasonal" and prior["page"] == "/guide.html":
+        if "guide:seasonal-404" in state["states"]:
+            return [{"issue": "W06", "fault": True, "kind": "broken_link", "actual": "季节通行链接进入 HTTP 404 页面。"}]
+        if state["page"] == "/guide.html" and state["fragment"] == "#seasonal":
+            return [{"issue": "W06", "fault": False, "kind": "broken_link", "actual": "链接定位到 Seasonal access 段落。"}]
+    if task.issue == "W05" and hit == "parking" and prior["page"] == "/route.html?id=fern-creek":
+        if state["panel"] == "What to bring":
+            kind = "no_effect" if prior["panel"] == state["panel"] else "unexpected_result"
+            return [{"issue": "W05", "fault": True, "kind": kind, "actual": "点击后显示 What to bring 装备面板。"}]
+        if prior["panel"] != "Parking & access" and state["panel"] == "Parking & access":
+            return [{"issue": "W05", "fault": False, "kind": "unexpected_result", "actual": "点击后显示 Parking & access 停车面板。"}]
+    return []
 
 
 async def seed_saved_hike(page: Page, origin: str) -> None:
@@ -154,43 +177,51 @@ async def seed_saved_hike(page: Page, origin: str) -> None:
 
 
 def matches(claim: dict, opportunity: dict) -> bool:
-    target = claim["target"].casefold()
-    observed = claim["observation"].casefold().replace("’", "'")
+    target = normalized(claim["target"])
+    observed = normalized(claim["observation"])
     kind = claim["kind"]
     if opportunity["issue"] == "W01":
         saved = r"\b(saved|shortlist|bookmarks?)\b"
         region = r"\b(nav(?:igation)?|header|menu|top bar)\b"
-        absence = (r"\b(?:no|missing|absent|hidden|without|unable to find|can(?:not|'t) find|could(?: not|n't) find|"
-                   r"not (?:visible|present|available|listed|shown|displayed|in)|does(?: not|n't) (?:show|include)|"
-                   r"(?:do not|don't) see)\b")
+        absence = (rf"\b(?:no|without|missing|lacks?|unable to find|can(?:not|'t) (?:see|find)|"
+                   rf"could(?: not|n't) find|does(?: not|n't) (?:show|include|have)|(?:do not|don't) see) "
+                   rf"(?:(?:a|any|the|visible) )?{saved}|{saved}(?: (?:link|entry|tab|button|option))?"
+                   rf" (?:is |was )?(?:missing|absent|hidden|not (?:visible|present|available|listed|shown|displayed|in))\b")
         return (kind == "missing_control" and bool(re.search(saved + "|" + region, target))
-                and bool(re.search(saved, observed)) and bool(re.search(region, f"{target} {observed}"))
-                and bool(re.search(absence, observed)))
+                and bool(re.search(region, f"{target} {observed}")) and bool(re.search(absence, observed))
+                and not re.search(r"\b(?:not|never) (?:missing|absent|hidden)\b", observed))
     if opportunity["issue"] == "W06":
         return (kind in {"broken_link", "unexpected_result"}
                 and bool(re.search(r"\b(seasonal|access|404|error (?:page|response))\b", target))
-                and bool(re.search(r"\b(404|not found|broken|dead link|error (?:page|response))\b", observed)))
+                and bool(re.search(r"\b(404|not found|broken|dead link|error (?:page|response))\b", observed))
+                and not re.search(r"\b(?:did not|didn't|never|no|not)\b.{0,45}"
+                                  r"\b(?:404|broken|dead link|error (?:page|response))\b", observed))
     if not re.search(r"\b(parking|access|tab|gear|what to bring)\b", target):
         return False
     if kind == "no_effect":
         return (not opportunity["fault"] or opportunity["kind"] == "no_effect") and bool(
             re.search(r"\b(no change|no effect|no response|not change|didn't change|unchanged|still|remains)\b", observed))
-    return kind == "unexpected_result" and bool(re.search(r"\b(what to bring|gear|equipment|packing)\b", observed))
+    gear = r"(?:what to bring|(?:gear|equipment|packing) (?:panel|section|list|tab))"
+    return (kind == "unexpected_result"
+            and bool(re.search(rf"\b(?:opened|shows?|showed|displayed|landed on|revealed|still (?:shows?|on))\b"
+                               rf"[^.!?]{{0,35}}\b{gear}\b", observed))
+            and not re.search(rf"\b(?:not|never|\w+n't|instead of|rather than)\b[^.!?]{{0,40}}\b{gear}\b|"
+                              rf"\b{gear}\b[^.!?]{{0,30}}\b(?:was replaced|closed|disappeared)\b", observed))
 
 
-def score(run_dir: Path, task: Task, result: dict) -> dict:
-    events = [event.model_dump(mode="json") for event in read_log(run_dir / "agent.jsonl")]
-    actions = [event.model_dump(mode="json") for event in read_log(run_dir / "actions.jsonl") if event.event == "action"]
-    observations = {
-        row["observation"]["observation_id"]: row for row in actions
-        if row["status"] == "ok" and row.get("observation")
-    }
-    screenshots = {key: row["observation"]["screenshot"] for key, row in observations.items()}
-    screenshots.update({
-        row["observation_id"]: row["observation"]["screenshot"] for row in events
-        if row["event"] == "model_requested" and row.get("observation")
-    })
-    coverage = [row["inspection"]["coverage"] for row in observations.values() if row.get("inspection")]
+def score(run_dir: Path, task: Task | None = None, result: dict | None = None) -> dict:
+    evidence = RunEvidence.read(run_dir)
+    if task is None:
+        goal = evidence.event("run_started")["config"]["task"]
+        task = next((item for item in TASKS if item.goal == goal), None)
+        if task is None:
+            raise ValueError("The run does not match a Waymark discovery task.")
+    if result is None:
+        result = evidence.event("run_finished")
+    screenshots = evidence.screenshots
+    observations = evidence.observations
+    coverage = [row["inspection"]["coverage"] for row in observations.values()
+                if "coverage" in (row.get("inspection") or {})]
     pages = sorted({item["page"] for item in coverage})
     states = sorted({state for item in coverage for state in item["states"]})
     by_action = {}
@@ -199,14 +230,15 @@ def score(run_dir: Path, task: Task, result: dict) -> dict:
     history = []
     for view, row in observations.items():
         inspection = row.get("inspection") or {}
-        step = {"step": row["step"], "action_id": row["action_id"], "action": row["action"],
+        step = {"step": row.get("step", 0), "action_id": row.get("action_id"),
+                "action": row.get("action", {"type": "observe"}),
                 "page": inspection.get("coverage", {}).get("page", ""), "screenshot": screenshots[view]}
         # Initial navigation URLs contain the fixture flag and an ephemeral port.
         if step["action"]["type"] == "navigate":
             step["action"] = {"type": "navigate", "page": step["page"]}
         history.append(step)
-        for item in inspection.get("opportunities", []):
-            proof = {**item, "step": row["step"], "action_id": row["action_id"],
+        for item in inspected_opportunities(task, inspection):
+            proof = {**item, "step": step["step"], "action_id": step["action_id"],
                      "page": step["page"], "before": screenshots.get(row.get("before_observation_id")),
                      "after": screenshots[view]}
             opportunities.append(proof)
@@ -216,8 +248,10 @@ def score(run_dir: Path, task: Task, result: dict) -> dict:
                 by_action[row["action_id"]] = proof
 
     claims = []
-    for row in events:
-        action_proof = by_action.get(row.get("action_id"))
+    for row in evidence.agent_events:
+        observed_view = observations.get(row.get("observation_id"), {})
+        action_id = row.get("action_id")
+        action_proof = by_action.get(action_id) if observed_view.get("action_id") == action_id else None
         view_proof = by_view.get(row.get("observation_id"))
         if row["event"] == "ux_finding":
             candidate = row["finding"]
@@ -237,7 +271,6 @@ def score(run_dir: Path, task: Task, result: dict) -> dict:
             proof = action_proof if matches(candidate, action_proof) else None
         else:
             continue
-        observed_view = observations.get(row.get("observation_id"), {})
         page = (observed_view.get("inspection") or {}).get("coverage", {}).get("page", "")
         related_step = (proof or {}).get("step", observed_view.get("step", 0))
         claim = {
@@ -258,12 +291,17 @@ def score(run_dir: Path, task: Task, result: dict) -> dict:
     status = next((name for name in ("confirmed", "false_positive") if any(c["verdict"] == name for c in claims)), None)
     if status is None:
         status = "encountered_unreported" if triggered else "normal_checked" if verified_normal else "not_encountered"
-    reached = task.source_state in states
-    answer_matches = bool(re.search(task.answer, result.get("answer") or "", re.I))
+    seen_states = {
+        state for view in evidence.requested_views
+        for state in (observations.get(view, {}).get("inspection") or {}).get("coverage", {}).get("states", [])
+    }
+    reached = task.source_state in seen_states
+    answer_status = task.answer_status(result.get("answer") or "")
+    answer_matches = answer_status == "matched"
     return {
         "coverage": {"pages": pages, "states": states}, "opportunities": opportunities, "claims": claims,
         "issue_status": status, "history": history,
-        "task_check": {"source_seen": reached, "answer_matches": answer_matches,
+        "task_check": {"source_seen": reached, "answer_matches": answer_matches, "answer_status": answer_status,
                        "passed": reached and answer_matches and result.get("status") == "completed"},
     }
 
@@ -375,6 +413,7 @@ async def run(args: argparse.Namespace, origin: str, output: Path, tasks: tuple[
                                                 max_steps=args.steps, timeout_seconds=args.run_timeout,
                                                 model_timeout_seconds=45, assess_interactions=True, discover_issues=True),
                                     model, path, inspect_action=inspection.inspect,
+                                    inspect_observation=inspection.inspect_observation,
                                     initialize_page=partial(seed_saved_hike, origin=origin) if task.issue == "W01" else None,
                                     model_metadata={"provider": "local", "requested_id": args.model,
                                                     "max_output_tokens": args.max_output_tokens, "structured_output": True},
@@ -402,7 +441,17 @@ def main() -> None:
     parser.add_argument("--model", default="qwen3-vl-8b-local")
     parser.add_argument("--base-url", default="http://127.0.0.1:8081/v1")
     parser.add_argument("--output", type=Path)
+    parser.add_argument("--rescore", type=Path, metavar="RUN_DIR", help="Read one saved trial and print JSON scores")
     args = parser.parse_args()
+    if args.rescore:
+        if args.task and len(args.task) != 1:
+            parser.error("--rescore accepts at most one --task.")
+        task = next((item for item in TASKS if args.task and item.name == args.task[0]), None)
+        try:
+            print(json.dumps(score(args.rescore, task=task), ensure_ascii=True, indent=2))
+        except (OSError, ValueError) as error:
+            parser.error(str(error))
+        return
     if (args.repeats < 1 or not 1 <= args.steps < MAX_STEPS or args.max_output_tokens < 1
             or not 0 < args.run_timeout <= 300):
         parser.error("Use positive repeats and token budget, a supported step limit, and a timeout up to 300 seconds.")

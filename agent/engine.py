@@ -15,7 +15,10 @@ from browser.actions import MAX_STEPS, CenterReading, Click, Navigate, PointerAc
 from browser.input_devices import REACTION_TIME_MS, ContinuousPointerMode, Device
 from browser.touch_motion import TouchMotion
 from browser.viewport import Viewport
-from browser.worker import RUN_TIMEOUT, ActionEffect, ActionInspector, BrowserWorker, PageObservation, browser_worker, origin
+from browser.worker import (
+    RUN_TIMEOUT, ActionEffect, ActionInspector, BrowserWorker, ObservationInspector, PageObservation, browser_worker,
+    origin,
+)
 from logs import EventSink, RunEvents
 from logs.provenance import capture_environment
 from logs.report import write_report
@@ -489,6 +492,7 @@ async def run_agent(
     config: AgentConfig, model: ExplorerModel, output: Path, *, headed: bool = False,
     inspect_final: Callable[[Page], Awaitable[None]] | None = None,
     inspect_action: ActionInspector | None = None,
+    inspect_observation: ObservationInspector | None = None,
     initialize_page: Callable[[Page], Awaitable[None]] | None = None,
     model_metadata: dict[str, str | int | bool] | None = None,
 ) -> AgentResult:
@@ -504,6 +508,7 @@ async def run_agent(
         touch_motion=config.touch_motion, touch_seed=config.touch_seed,
         reading_layout=config.attention == "scan",
         inspect_action=inspect_action,
+        inspect_observation=inspect_observation,
         initialize_page=initialize_page,
     ) as worker:
         with events.open_log(output / "agent.jsonl", source="agent") as emit:
