@@ -517,6 +517,24 @@ uv run --locked python -m tools.ux_discovery --rescore path/to/discovery/01-save
 
 The directed benchmark records what the website did and what the agent reported. Trials with missing assessments are counted separately, and ambiguous or unsupported assessments can be marked unresolved. Discovery passes a task when the agent received a screenshot of the source, its answer satisfied the task rule, and it reported completion.
 
+## 独立复盘与起点对照 / Independent review and starting point comparison
+
+将 `--discovery` 指向之前生成的开放探索目录。以下命令复盘已有的收藏任务，并实跑停车起点对照。默认在本次运行期间启动仓库配套的本地模型，也可以用 `--base-url` 连接已有服务。
+
+Point `--discovery` at a previous open-discovery run directory. This command reviews the saved-hike trials and runs the parking starting-point comparison. It starts the bundled local model for the run by default. Use `--base-url` to connect to an existing server.
+
+```sh
+uv run --locked python -m tools.ux_diagnostics --discovery runs/ux-discovery-YYYYMMDDTHHMMSS-example
+```
+
+收藏复盘使用原始到达截图、最后一帧和操作时间线。停车复盘逐次查看成功点击的前后截图。有原始日志时，验收器复用离线评分逻辑读取证据。复盘器使用单独的模型调用。若已有服务支持多个模型，可用 `--review-model` 指定另一个模型。测试版本、预置问题及 Agent 的原始判断只提供给验收器。
+
+Saved-hike review uses the arrival screenshot, the last frame, and the action timeline. Parking review inspects the before-and-after screenshots for each successful click. When the original logs are present, the benchmark uses the offline scorer to read the evidence. The reviewer makes separate model calls. If an existing server supports multiple models, use `--review-model` to select one for review. The variant, seeded issue, and original agent judgment stay in the scoring step.
+
+默认每个停车起点在正常版和问题版各跑两轮。两组使用相同的任务、角色、模型、视口、步数和超时。`index.html` 汇总触发、初次识别、复盘补回和正常版误报，逐轮链接到复盘所见的截图。`report.json` 保存原始判断和核验结果。
+
+By default, each parking start runs twice against each variant. Both starts use the same goal, persona, model, viewport, action limit, and timeout. Open `index.html` for exposure, initial recognition, recovered findings, and false positives on the normal variant. Each trial links to the screenshots shown to the reviewer. `report.json` preserves the judgments and scoring results.
+
 ## 验证 / Verify
 
 Waymark 测试站提供响应式路线目录、详情、收藏、FAQ 和模拟联系表单。可以比较正常版与预置问题版，启动命令和复现表见 [`mock/README.md`](../mock/README.md)。

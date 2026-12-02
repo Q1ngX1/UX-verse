@@ -133,6 +133,12 @@ Start the local vision model, then let the agents find a saved hike, seasonal ac
 uv run --locked python -m tools.ux_discovery --compare-personas
 ```
 
+### 复盘漏报并比较起点 / Review missed issues and compare starts
+
+把已有的开放探索目录交给独立复盘器。它先核对收藏任务的截图和操作，再比较从首页和路线详情页开始的停车任务。报告记录 Agent 有没有走到现场、有没有识别问题，以及复盘有没有补回。[复盘指南](docs/usage.md#独立复盘与起点对照--independent-review-and-starting-point-comparison)
+
+Give the independent reviewer an existing discovery run directory. It reviews the saved-hike screenshots and actions, then compares parking tasks started from the homepage and the route detail page. The report records whether the agent reached the issue, identified it, and whether the reviewer recovered it. [Review guide](docs/usage.md#独立复盘与起点对照--independent-review-and-starting-point-comparison)
+
 ## 工作原理与路线图 / How it works and roadmap
 
 Playwright Worker 截取当前视口。Explorer 将截图和任务上下文交给视觉模型，校验下一步操作，再由 Worker 执行。每轮观测和操作都进入运行记录，指定的交互问题可交给 Evaluator 在独立会话中复现。

@@ -560,6 +560,73 @@ dt {{ font-weight: 600; }} dd {{ margin: 0 0 6px; }}
     return destination
 
 
+def write_diagnostics_report(root: Path, manifest: dict) -> Path:
+    root = root.resolve()
+    groups = {"saved": "收藏复盘", "home": "停车 · 从首页出发", "detail": "停车 · 从详情页出发"}
+    verdicts = {"none": "无明确问题", "uncertain": "证据不足", "confirmed": "确认发现", "false_positive": "误报",
+                "needs_review": "待人工复核", "model_error": "模型错误"}
+    headers = ("分组", "问题版轮次", "到达详情页", "触发／遇到", "Agent 识别", "复盘识别", "补回",
+               "正常版误报／核验", "正常版待复核轮次", "复盘模型错误")
+    summaries = []
+    for group, counts in manifest["summary"].items():
+        values = (groups[group], counts["seeded_runs"], counts["target_reached"] if group != "saved" else "—",
+                  counts["triggered"], counts["initial_detected"], counts["review_confirmed"], counts["recovered"],
+                  f'{counts["false_positives"]}/{counts["normal_checked"]}', counts["normal_pending"], counts["review_errors"])
+        summaries.append("<tr>" + "".join(f"<td>{_e(value)}</td>" for value in values) + "</tr>")
+
+    trials = []
+    for trial in manifest["trials"]:
+        folder = trial["folder"]
+        label = f'{groups[trial["group"]]} · {"正常版" if trial["variant"] == "normal" else "问题版"} · {folder}'
+        details = _table({
+            "遇到问题": "是" if trial["issues_encountered"] else "否",
+            "Agent 识别": "是" if trial["initial_detected"] else "否",
+            "复盘补回": "是" if trial["recovered"] else "否",
+            "Agent 状态": trial["explorer_status"],
+        })
+        if trial.get("run_report") and (report := _asset(root, f'{folder}/{trial["run_report"]}')):
+            details += f'<p><a href="{report}">原始操作时间线</a></p>'
+        for review in trial["reviews"]:
+            claim = review.get("review") or {}
+            title = f'第 {review["focus_step"]} 步 · {verdicts[review["verdict"]]}'
+            body = _table({"复盘判断": claim.get("observation") or review.get("error"),
+                           "对象": claim.get("target") or "—",
+                           "独立核验": (review.get("proof") or {}).get("actual", "—")})
+            frames = []
+            for index, filename in enumerate(review["frames"]):
+                if url := _asset(root, f"{folder}/{filename}"):
+                    caption = ("操作前", "操作后")[index] if review["mode"] == "click" else ("到达页面", "最后一帧")[index]
+                    if filename == review.get("evidence"):
+                        caption += " · 复盘引用"
+                    frames.append(f'<figure><a href="{url}"><img loading="lazy" src="{url}" alt="{caption}"></a>'
+                                  f'<figcaption>{caption}</figcaption></figure>')
+            details += _details(title, body + '<div class="frames">' + "".join(frames) + "</div>")
+        if not trial["reviews"]:
+            details += "<p>本轮没有可复盘的点击。</p>"
+        trials.append(_details(label, details))
+
+    (root / "report.json").write_text(_json(manifest) + "\n", encoding="utf-8")
+    destination = root / "index.html"
+    destination.write_text(f"""<!doctype html>
+<html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>UX-verse · 路径诊断与独立复盘</title><style>
+:root {{ font: 16px/1.5 system-ui,sans-serif; color: #17253a; background: #edf1f5; }}
+body {{ max-width: 1150px; margin: 32px auto; padding: 0 16px; }}
+section,details {{ background: white; border: 1px solid #ccd5df; border-radius: 10px; padding: 14px; margin: 12px 0; }}
+.table {{ overflow-x: auto; }} table {{ border-collapse: collapse; width: 100%; }}
+th,td {{ text-align: left; padding: 8px; border-bottom: 1px solid #ccd5df; }}
+.frames {{ display: grid; grid-template-columns: repeat(auto-fit,minmax(min(280px,100%),1fr)); gap: 12px; }}
+figure {{ margin: 0; }} img {{ width: 100%; border-radius: 6px; }}
+summary {{ cursor: pointer; }} a {{ color: #125696; }} dt {{ font-weight: 600; }} dd {{ margin: 0 0 6px; }}
+</style><h1>Waymark 路径诊断与独立复盘</h1>
+<p>{len(manifest["trials"])} / {manifest["planned_runs"]} 轮 · 复盘模型 {_e(manifest["review_model"])}</p>
+<section><h2>覆盖与识别</h2><div class="table"><table><thead><tr>{''.join(f'<th>{h}</th>' for h in headers)}</tr></thead>
+<tbody>{''.join(summaries)}</tbody></table></div></section>
+<section><h2>逐轮判断与截图</h2>{''.join(trials)}</section><p><a href="report.json">下载 JSON 结果</a></p></html>""",
+                           encoding="utf-8")
+    return destination
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("run_directory", type=Path)
