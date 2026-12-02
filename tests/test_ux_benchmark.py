@@ -4,6 +4,8 @@ from dataclasses import asdict
 from functools import partial
 from http.server import ThreadingHTTPServer
 from pathlib import Path
+from subprocess import check_output
+from sys import executable
 from tempfile import TemporaryDirectory
 from threading import Thread
 
@@ -12,26 +14,32 @@ from playwright.async_api import async_playwright
 from agent.engine import AgentConfig, run_agent
 from agent.model import ModelReply
 from browser.viewport import Viewport
-from logs import read_log
+from logs import RunEvents, read_log
 from logs.report import write_report, write_ux_benchmark_report
+from models.contracts import ModelError
 from tools.explorer_benchmark import MockHandler
-from tools.ux_benchmark import CASES, score, summarize
+from tools.ux_benchmark import CASES, CASES_BY_CODE, assessment_verdict, score, summarize
 
 
 class InteractionModel:
-    def __init__(self, point, expectation, outcome):
+    def __init__(self, point, expectation, outcome, observation=None, *, fail_after_click=False):
         self.point = point
         self.expectation = expectation
         self.outcome = outcome
+        self.observation = observation
+        self.fail_after_click = fail_after_click
 
     async def decide(self, request):
         if request.history:
             assert request.previous_click_screenshot == self.before_screenshot
             assert request.history[-1].expected_effect == self.expectation
+            if self.fail_after_click:
+                raise ModelError("The model failed after the click.")
             decision = {
                 "type": "stop", "reason": "Observed the result.", "outcome": "completed",
-                "assessment": {"outcome": self.outcome, "observation": "Visible result after the click."},
             }
+            if self.outcome is not None:
+                decision["assessment"] = {"outcome": self.outcome, "observation": self.observation}
         elif self.point:
             self.before_screenshot = request.observation.screenshot_png
             decision = {
@@ -73,12 +81,17 @@ class UXBenchmarkTest(unittest.IsolatedAsyncioTestCase):
                             box = await control.bounding_box()
                             point = (round(box["x"] + box["width"] / 2), round(box["y"] + box["height"] / 2))
                             outcome = "as_expected" if variant == "normal" else case.issue_outcome
+                            observation = {
+                                "W05": ("The Parking & access panel opened.", "It opened What to bring."),
+                                "W03": ("The filter changed to All difficulties.", "The difficulty stayed Easy."),
+                                "W02": ("It opened Fern Creek Loop details.", "It stayed in the route directory."),
+                            }[case.code][variant == "issues"]
                             folder = f"{case.code}-{variant}"
                             root = output / folder
                             result = await run_agent(
                                 AgentConfig(target=target, task=case.task, viewport=viewport, assess_interactions=True),
-                                InteractionModel(point, case.expected_state, outcome), root,
-                                inspect_action=case.inspect,
+                                InteractionModel(point, case.expected_state, outcome, observation), root,
+                                inspect_action=case.inspect, inspect_observation=case.inspect_observation,
                             )
                             trial = {
                                 **score(root), "case": case.code, "folder": folder, "variant": variant,
@@ -107,6 +120,23 @@ class UXBenchmarkTest(unittest.IsolatedAsyncioTestCase):
                             self.assertIn(check["before_screenshot"], report)
                             self.assertIn(check["after_screenshot"], report)
                             records.append(trial)
+                            if case.code == "W03" and variant == "normal":
+                                missing = output / "missing-assessment"
+                                failed = await run_agent(
+                                    AgentConfig(target=target, task=case.task, viewport=viewport,
+                                                assess_interactions=True),
+                                    InteractionModel(point, case.expected_state, None, fail_after_click=True),
+                                    missing, inspect_action=case.inspect,
+                                )
+                                self.assertEqual(failed.status, "model_error")
+                                rescored = json.loads(check_output(
+                                    [executable, "-m", "tools.ux_benchmark", "--rescore", str(missing)]
+                                ))
+                                self.assertEqual(rescored["checks"][0]["outcome"], "as_expected")
+                                self.assertEqual(rescored["verdict"], "assessment_missing")
+                                summary = summarize([{**trial, **rescored}], ("generic",))["generic"]
+                                self.assertEqual(summary["normal_runs_checked"], 0)
+                                self.assertEqual(summary["runs_with_missing_assessment"], 1)
                 case = CASES[0]
                 root = output / "not-triggered"
                 await run_agent(
@@ -137,7 +167,8 @@ class UXBenchmarkTest(unittest.IsolatedAsyncioTestCase):
             {**shared, "verdict": "confirmed", "checks": [{"outcome": "unexpected_effect"}]},
             {**shared, "case": "W03", "verdict": "missed", "checks": [{"outcome": "no_effect"}]},
             {**shared, "case": "W02", "verdict": "not_triggered", "checks": []},
-            {**shared, "variant": "normal", "verdict": "false_positive", "checks": [{"outcome": "as_expected"}]},
+            {**shared, "variant": "normal", "verdict": "false_positive",
+             "checks": [{"outcome": "as_expected", "verdict": "false_positive"}]},
             {**shared, "cohort": "generic", "verdict": "missed", "checks": [{"outcome": "unexpected_effect"}]},
         ]
         report = summarize(records, ("generic", "personas"))
@@ -154,3 +185,44 @@ class UXBenchmarkTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(parking.outcome("Route overview", "What to bring"), "unexpected_effect")
         self.assertEqual(parking.outcome("What to bring", "What to bring"), "no_effect")
         self.assertEqual(parking.outcome("Route overview", None), "uncertain")
+
+    def test_matching_outcome_alone_does_not_confirm_the_finding(self):
+        case = CASES_BY_CODE["W03"]
+        for observation in ("The reservation confirmation did not open.", "The filter is no longer set to Easy."):
+            self.assertEqual(assessment_verdict(case, "no_effect", {
+                "outcome": "no_effect", "observation": observation,
+            }), "missed")
+        self.assertEqual(assessment_verdict(case, "no_effect", {
+            "outcome": "no_effect", "observation": "The difficulty filter is still set to Easy.",
+        }), "confirmed")
+        self.assertEqual(assessment_verdict(case, "as_expected", {
+            "outcome": "uncertain", "observation": "I cannot read the filter.",
+        }), "unresolved")
+        parking = CASES_BY_CODE["W05"]
+        self.assertEqual(assessment_verdict(parking, "unexpected_effect", {
+            "outcome": "unexpected_effect", "observation": "What to bring was replaced with Parking & access.",
+        }), "missed")
+        self.assertEqual(assessment_verdict(parking, "as_expected", {
+            "outcome": "as_expected", "observation": "Clicking the Parking & access tab did nothing.",
+        }), "unresolved")
+
+    def test_refreshed_assessment_must_match_the_recorded_click_state(self):
+        for refreshed_state, expected in (("Easy", "confirmed"), ("All difficulties", "assessment_missing")):
+            with self.subTest(refreshed_state=refreshed_state), TemporaryDirectory() as directory:
+                root = Path(directory)
+                events = RunEvents()
+                url = "http://127.0.0.1/routes.html"
+                with (events.open_log(root / "actions.jsonl", source="browser") as browser,
+                      events.open_log(root / "agent.jsonl", source="agent") as agent):
+                    browser("action", action_id="click", step=2, status="ok", action={"type": "click"},
+                            observation={"observation_id": "clicked", "url": url, "screenshot": "clicked.png"},
+                            inspection={"code": "W03", "before": "Easy", "after": "Easy"})
+                    browser("idle_observed", step=2,
+                            observation={"observation_id": "refreshed", "url": url, "screenshot": "refreshed.png"},
+                            inspection={"benchmark_state": refreshed_state})
+                    agent("interaction_assessed", action_id="click", observation_id="refreshed",
+                          assessment={"outcome": "no_effect", "observation": "The difficulty still shows Easy."})
+                result = score(root)
+                self.assertEqual(result["verdict"], expected)
+                self.assertEqual(result["checks"][0]["assessed_screenshot"],
+                                 "refreshed.png" if expected == "confirmed" else None)

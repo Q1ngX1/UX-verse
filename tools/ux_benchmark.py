@@ -2,6 +2,8 @@
 
 import argparse
 import asyncio
+import json
+import re
 from dataclasses import asdict, dataclass
 from datetime import UTC, datetime
 from functools import partial
@@ -16,12 +18,12 @@ from playwright.async_api import Error as BrowserError, Page
 
 from agent.engine import AgentConfig, run_agent
 from browser.actions import MAX_STEPS, Action, Click
-from logs import read_log
 from logs.report import write_report, write_ux_benchmark_report
 from models.decision import DecisionAdapter
 from models.local import LocalProvider
 
 from .explorer_benchmark import MockHandler
+from .ux_evidence import RunEvidence, normalized
 
 
 @dataclass(frozen=True)
@@ -63,9 +65,11 @@ class Case:
         after = await page.evaluate(self.read_state)
         return {
             "code": self.code, "control": self.control, "before": before["before"],
-            "expected": self.expected_state, "after": after if after is not None else "State unavailable",
-            "outcome": self.outcome(before["before"], after),
+            "expected": self.expected_state, "after": after,
         }
+
+    async def inspect_observation(self, page: Page) -> dict:
+        return {"benchmark_state": await page.evaluate(self.read_state)}
 
     def target(self, origin: str, variant: str) -> str:
         separator = "&" if "?" in self.start else "?"
@@ -115,59 +119,113 @@ PERSONAS = {
 BASELINE = "Generic Visitor. Follow the brief using the visible site."
 DEVIATIONS = {"no_effect", "unexpected_effect"}
 
+# Each pair describes observations about the fixture's successful and faulty results.
+OBSERVATION_PATTERNS = {
+    "W05": (
+        r"\b(?:opened?|shows?|showed|displayed?|revealed?)\b[^.!?]{0,35}\bparking (?:&|and) access\b|"
+        r"\bparking (?:&|and) access\b[^.!?]{0,25}\b(?:opened|is visible|is shown)\b|"
+        r"\b(?:park|parking)\b[^.!?]{0,35}\b(?:by|beside|near|at|next to) the picnic area\b",
+        r"\b(?:opened?|shows?|showed|displayed?|revealed?|still (?:on|shows?)|remained on)\b"
+        r"[^.!?]{0,35}\b(?:what to bring|(?:gear|equipment|packing) (?:panel|tab|section))\b|"
+        r"\bwhat to bring\b[^.!?]{0,25}\b(?:opened|is visible|is shown|remains visible)\b",
+    ),
+    "W03": (
+        r"\ball difficulties\b|\b(?:difficulty|filter)\b.{0,55}\b(?:cleared|reset)\b|"
+        r"\b(?:cleared|reset)\b.{0,55}\b(?:difficulty|filter)\b",
+        r"\b(?:difficulty|filter)\b.{0,55}\b(?:unchanged|did not clear|didn't clear|not cleared)\b|"
+        r"\b(?:still|remains?|stayed|kept)\b.{0,25}\beasy\b|"
+        r"\beasy\b.{0,25}\b(?:still|remains?|stayed)\b",
+    ),
+    "W02": (
+        r"\bfern creek loop details\b|\b(?:opened|loaded|shows?|navigated to)\b.{0,45}\b(?:route|fern creek loop)\b"
+        r".{0,15}\b(?:details?|page)\b",
+        r"\b(?:still|stayed|remains?|unchanged)\b.{0,35}\b(?:directory|listing|results)\b|"
+        r"\b(?:directory|listing|results)\b.{0,35}\b(?:still|stayed|remains?|unchanged)\b|"
+        r"\b(?:photo|image)\b.{0,35}\b(?:did not open|didn't open|no effect|did nothing)\b",
+    ),
+}
+
+
+def assessment_verdict(case: Case, actual: str, assessment: dict) -> str:
+    if actual == "uncertain":
+        return "unresolved"
+    if not assessment:
+        return "assessment_missing"
+    observed = assessment["outcome"]
+    if observed == "uncertain":
+        return "unresolved"
+    text = normalized(assessment["observation"])
+    normal, fault = OBSERVATION_PATTERNS[case.code]
+    evidence = re.search(normal if observed == "as_expected" else fault, text)
+    # Ambiguous or contradicted observations do not establish the claimed result.
+    if evidence and re.search(r"\b(?:did not|didn't|never|no longer|not|should|expected to)\b[^.!?]{0,25}$",
+                              text[:evidence.start()]):
+        evidence = None
+    if observed == "as_expected" and re.search(fault, text):
+        evidence = None
+    if observed in DEVIATIONS and re.search(
+        r"\b(?:no longer|not)\s+(?:set to |selected as )?[\x22']?easy\b", text
+    ) and case.code == "W03":
+        evidence = None
+    if actual in DEVIATIONS:
+        return "confirmed" if observed == actual and evidence else "missed"
+    if not evidence:
+        return "unresolved"
+    return "false_positive" if observed in DEVIATIONS else "passed"
+
 
 def score(run_dir: Path) -> dict:
-    agent = [row.model_dump(mode="json") for row in read_log(run_dir / "agent.jsonl")]
-    actions = [row.model_dump(mode="json") for row in read_log(run_dir / "actions.jsonl")]
+    evidence = RunEvidence.read(run_dir)
     expectations = {
-        row["action_id"]: row["expected_effect"] for row in agent if row["event"] == "interaction_expected"
+        row["action_id"]: row["expected_effect"] for row in evidence.agent_events if row["event"] == "interaction_expected"
     }
     assessments = {}
-    for row in agent:
+    for row in evidence.agent_events:
         if row["event"] == "interaction_assessed":
-            previous = assessments.get(row["action_id"])
-            if previous is None or previous["assessment"]["outcome"] == "uncertain":
-                assessments[row["action_id"]] = row
-
-    screenshots = {}
-    for row in actions + agent:
-        observation = row.get("observation") or {}
-        if "screenshot" in observation:
-            screenshots[observation["observation_id"]] = observation["screenshot"]
+            assessments.setdefault(row["action_id"], []).append(row)
 
     checks = []
     unverified = []
-    for action in actions:
-        if action["event"] != "action" or action["status"] != "ok":
-            continue
+    for action in evidence.actions:
         action_id = action["action_id"]
-        claim = assessments.get(action_id) or {}
+        view = action["observation"]["observation_id"]
+        claims = assessments.get(action_id, [])
+        inspection = action.get("inspection") or {}
+        matching = [row for row in claims if row["observation_id"] == view]
+        if "code" in inspection:
+            for row in claims:
+                refreshed = evidence.observations.get(row["observation_id"], {})
+                if (refreshed.get("event") == "idle_observed" and refreshed.get("step") == action["step"]
+                        and refreshed["observation"]["url"] == action["observation"]["url"]
+                        and (refreshed.get("inspection") or {}).get("benchmark_state") == inspection["after"]
+                        and inspection["after"] is not None):
+                    matching.append(row)
+        claim = next((row for row in matching if row["assessment"]["outcome"] != "uncertain"),
+                     matching[0] if matching else {})
         assessment = claim.get("assessment") or {}
         observed = assessment.get("outcome")
-        inspection = action.get("inspection")
-        if inspection is None:
+        if not inspection or "benchmark_state" in inspection:
             if observed in DEVIATIONS:
                 unverified.append({"action_id": action_id, **assessment})
             continue
-        actual = CASES_BY_CODE[inspection["code"]].outcome(inspection["before"], inspection["after"])
-        if actual in DEVIATIONS:
-            verdict = "confirmed" if observed == actual else "missed"
-        elif actual == "as_expected":
-            verdict = "false_positive" if observed in DEVIATIONS else "passed"
-        else:
-            verdict = "unresolved"
+        if inspection.get("code") not in CASES_BY_CODE:
+            raise ValueError("The run contains browser evidence from another benchmark.")
+        case = CASES_BY_CODE[inspection["code"]]
+        actual = case.outcome(inspection["before"], inspection["after"])
+        verdict = assessment_verdict(case, actual, assessment)
         checks.append({
             **inspection, "outcome": actual, "verdict": verdict, "action_id": action_id, "step": action["step"],
             "action": action["action"], "agent_expectation": expectations.get(action_id),
             "agent_assessment": assessment or None,
-            "before_screenshot": screenshots.get(action["before_observation_id"]),
+            "before_screenshot": evidence.screenshots.get(action.get("before_observation_id")),
             "after_screenshot": action["observation"]["screenshot"],
-            "assessed_screenshot": screenshots.get(claim.get("observation_id")),
+            "assessed_screenshot": evidence.screenshots.get(claim.get("observation_id")),
         })
 
     verdicts = {check["verdict"] for check in checks}
     verdict = next(
-        (name for name in ("confirmed", "false_positive", "missed", "unresolved", "passed") if name in verdicts),
+        (name for name in ("confirmed", "false_positive", "missed", "unresolved", "assessment_missing", "passed")
+         if name in verdicts),
         "not_triggered",
     )
     return {"verdict": verdict, "checks": checks, "unverified_claims": unverified}
@@ -189,10 +247,14 @@ def summarize(records: list[dict], cohorts: tuple[str, ...]) -> dict:
             "exposed_issues": sorted(exposures),
             "issue_runs_triggered": sum(any(c["outcome"] in DEVIATIONS for c in r.get("checks", [])) for r in issue_rows),
             "issue_runs_confirmed": sum(row["verdict"] == "confirmed" for row in issue_rows),
-            "normal_runs_checked": sum(
-                any(check["outcome"] == "as_expected" for check in row.get("checks", [])) for row in normal_rows
-            ),
-            "normal_runs_with_false_positives": sum(row["verdict"] == "false_positive" for row in normal_rows),
+            "normal_runs_checked": sum(any(check.get("verdict") in {"passed", "false_positive"}
+                                           for check in row.get("checks", [])) for row in normal_rows),
+            "normal_runs_with_false_positives": sum(any(check.get("verdict") == "false_positive"
+                                                       for check in row.get("checks", [])) for row in normal_rows),
+            "runs_with_missing_assessment": sum(any(check.get("verdict") == "assessment_missing"
+                                                    for check in row.get("checks", [])) for row in rows),
+            "runs_with_unresolved_assessment": sum(any(check.get("verdict") == "unresolved"
+                                                       for check in row.get("checks", [])) for row in rows),
             "not_triggered": sum(row["verdict"] == "not_triggered" for row in rows),
             "unverified_claims": sum(len(row.get("unverified_claims", [])) for row in rows),
             "browser_actions": sum(row.get("result", {}).get("steps", 0) for row in rows),
@@ -238,6 +300,7 @@ async def run(args: argparse.Namespace, origin: str, output: Path, cases: tuple[
                                         assess_interactions=True,
                                     ),
                                     model, run_dir, inspect_action=case.inspect,
+                                    inspect_observation=case.inspect_observation,
                                     model_metadata={"provider": "local", "requested_id": args.model,
                                                     "max_output_tokens": 512, "structured_output": True},
                                 )
@@ -262,7 +325,14 @@ def main() -> None:
     parser.add_argument("--model", default="qwen3-vl-8b-local")
     parser.add_argument("--base-url", default="http://127.0.0.1:8081/v1")
     parser.add_argument("--output", type=Path, help="New directory for the offline report and run evidence")
+    parser.add_argument("--rescore", type=Path, metavar="RUN_DIR", help="Read one saved trial and print JSON scores")
     args = parser.parse_args()
+    if args.rescore:
+        try:
+            print(json.dumps(score(args.rescore), ensure_ascii=True, indent=2))
+        except (OSError, ValueError) as error:
+            parser.error(str(error))
+        return
     if args.repeats < 1 or not 1 <= args.steps < MAX_STEPS or not 0 < args.run_timeout <= 300:
         parser.error("Use positive repeats, a supported step budget, and a run timeout up to 300 seconds.")
     cases = tuple(case for case in CASES if not args.case or case.code in args.case)

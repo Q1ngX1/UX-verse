@@ -502,6 +502,21 @@ The evaluator records reached pages, visible interaction states, and encountered
 
 Open `index.html` in the output directory for coverage, recognition, false positives, timeouts, and model errors by cohort. Confirmed issues are deduplicated by ID and retain the task, reporting persona, reproduction path, screenshots, and run report. A normal-variant screenshot provides a reference for the missing navigation entry. Click findings retain before-and-after screenshots. The same results and evidence paths are available in `report.json`.
 
+### 离线重算 / Offline rescoring
+
+两个工具都可以读取单轮子目录中的 `agent.jsonl` 和 `actions.jsonl`，按当前规则把评分结果以 JSON 打印到终端。重算无需启动浏览器或模型，也不会改写原报告。旧日志缺失的观测证据需要重新跑任务才能采集。
+
+Both tools can read `agent.jsonl` and `actions.jsonl` from an individual trial directory and print JSON scores using the current rules. Rescoring needs no browser or model and leaves the original report intact. Capturing observation evidence missing from an older log requires a new run.
+
+```sh
+uv run --locked python -m tools.ux_benchmark --rescore path/to/benchmark/01-W03-normal-1-generic
+uv run --locked python -m tools.ux_discovery --rescore path/to/discovery/01-saved-hike-issues-1-generic
+```
+
+定向基准分别记录网页实际结果和 Agent 的判断。没有报告判断的轮次单独统计，含糊或缺乏支持的判断标为待核验。开放探索只有在 Agent 收到过信息来源的截图、答案通过任务规则且 Agent 报告完成时，才记为任务通过。
+
+The directed benchmark records what the website did and what the agent reported. Trials with missing assessments are counted separately, and ambiguous or unsupported assessments can be marked unresolved. Discovery passes a task when the agent received a screenshot of the source, its answer satisfied the task rule, and it reported completion.
+
 ## 验证 / Verify
 
 Waymark 测试站提供响应式路线目录、详情、收藏、FAQ 和模拟联系表单。可以比较正常版与预置问题版，启动命令和复现表见 [`mock/README.md`](../mock/README.md)。

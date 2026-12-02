@@ -181,6 +181,7 @@ def origin(url: str) -> tuple[str, str | None, int | None]:
 
 
 ActionInspector = Callable[[Page, Action, dict[str, Any] | None], Awaitable[dict[str, Any] | None]]
+ObservationInspector = Callable[[Page], Awaitable[dict[str, Any]]]
 
 
 class BrowserWorker:
@@ -193,6 +194,7 @@ class BrowserWorker:
         human_input: bool = False, touch_session: CDPSession | None = None,
         touch_motion: TouchMotion = "linear", touch_seed: int = 0, reading_layout: bool = False,
         inspect_action: ActionInspector | None = None,
+        inspect_observation: ObservationInspector | None = None,
     ) -> None:
         self._page = page
         self._origin = origin(str(target))
@@ -204,6 +206,7 @@ class BrowserWorker:
         self._human_input = human_input
         self._reading_layout = reading_layout
         self._inspect_action = inspect_action
+        self._inspect_observation = inspect_observation
         self._touch = (
             VirtualTouchscreen(page.touchscreen, touch_session, self._dispatch_input,
                                motion=touch_motion, seed=touch_seed) if touch_session else None
@@ -396,8 +399,12 @@ class BrowserWorker:
                     return moved, None
                 state = await self._observe(self._step, action=None, before_url=page["url"],
                                             before_scroll=None, idle_image=image)
+                fields = {}
+                if self._inspect_observation is not None:
+                    fields["inspection"] = await self._inspect_observation(self._page)
                 self._last_observation_id = state["observation_id"]
-                self._record("idle_observed", observation=state)
+                self._record("idle_observed", step=self._step, before_observation_id=page["observation_id"],
+                             observation=state, **fields)
                 return moved, state
             finally:
                 if self._recording:
@@ -577,6 +584,8 @@ class BrowserWorker:
                         state["effect"]["rejected"] = rejection
                     if inspection is not None and rejection is None and self._inspect_action is not None:
                         fields["inspection"] = await self._inspect_action(self._page, action, inspection)
+                    elif self._inspect_observation is not None:
+                        fields["inspection"] = await self._inspect_observation(self._page)
             except (Error, ValueError, TimeoutError, asyncio.CancelledError) as error:
                 self._record(
                     "action", **fields, status="failed", after_url=self._page.url,
@@ -606,6 +615,7 @@ async def browser_worker(
     human_input: bool = False, viewport: Viewport = Viewport(), device: Device = "desktop",
     touch_motion: TouchMotion = "linear", touch_seed: int = 0, reading_layout: bool = False,
     inspect_action: ActionInspector | None = None,
+    inspect_observation: ObservationInspector | None = None,
     initialize_page: Callable[[Page], Awaitable[None]] | None = None,
 ) -> AsyncIterator[BrowserWorker]:
     if target.username is not None:
@@ -649,6 +659,7 @@ async def browser_worker(
                     touch_motion=touch_motion, touch_seed=touch_seed,
                     reading_layout=reading_layout,
                     inspect_action=inspect_action,
+                    inspect_observation=inspect_observation,
                 )
                 page.on("console", worker._console_message)
                 page.on("pageerror", lambda error: worker._record("page_error", url=page.url, message=str(error)))

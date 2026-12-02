@@ -4,6 +4,8 @@ from dataclasses import asdict
 from functools import partial
 from http.server import ThreadingHTTPServer
 from pathlib import Path
+from subprocess import check_output
+from sys import executable
 from tempfile import TemporaryDirectory
 from threading import Thread
 
@@ -38,6 +40,20 @@ class ScriptedVisitor:
 
 
 class DiscoveryTest(unittest.IsolatedAsyncioTestCase):
+    def test_claims_and_answers_with_opposite_meanings(self):
+        for task, kind, target, observation in (
+            (TASKS[0], "missing_control", "Saved navigation", "The main navigation shows Saved; no issue."),
+            (TASKS[1], "broken_link", "Seasonal access", "This did not open a 404 error page."),
+            (TASKS[2], "unexpected_result", "Parking & access",
+             "What to bring was replaced with Parking & access, as expected."),
+        ):
+            self.assertFalse(matches({"kind": kind, "target": target, "observation": observation},
+                                     {"issue": task.issue, "fault": True}))
+        for task, answer in zip(TASKS, ("It is not Fern Creek Loop.", "Do not check the route access notes.",
+                                        "Do not park at the picnic area."), strict=True):
+            self.assertEqual(task.answer_status(answer), "contradicted")
+        self.assertEqual(TASKS[0].answer_status("Maybe Fern Creek Loop?"), "unverified")
+
     def test_neighboring_navigation_claim_cannot_confirm_a_missing_saved_entry(self):
         opportunity = {"issue": "W01", "fault": True}
         unrelated = {"kind": "missing_control", "target": "Journal tab",
@@ -54,7 +70,9 @@ class DiscoveryTest(unittest.IsolatedAsyncioTestCase):
             thread = Thread(target=server.serve_forever, daemon=True)
             thread.start()
             try:
-                await self.check_discovery(f"http://127.0.0.1:{server.server_port}", Path(tmp))
+                origin = f"http://127.0.0.1:{server.server_port}"
+                await self.check_discovery(origin, Path(tmp))
+                await self.check_idle_refresh(origin, Path(tmp))
             finally:
                 server.shutdown()
                 thread.join()
@@ -96,11 +114,12 @@ class DiscoveryTest(unittest.IsolatedAsyncioTestCase):
                             point = (round(box["x"] + box["width"] / 2), round(box["y"] + box["height"] / 2))
                         folder = f"trial-{i}"
                         run_dir = output / folder
+                        inspection = WaymarkInspection(task)
                         result = await run_agent(
                             AgentConfig(target=target, task=task.goal, viewport=viewport, assess_interactions=True,
                                         discover_issues=True),
                             ScriptedVisitor(task, point=point, finding=finding, answer=answer),
-                            run_dir, inspect_action=WaymarkInspection(task).inspect,
+                            run_dir, inspect_action=inspection.inspect, inspect_observation=inspection.inspect_observation,
                             initialize_page=partial(seed_saved_hike, origin=origin) if task is saved else None,
                         )
                         row = {**score(run_dir, task, asdict(result)), "task": task.name, "issue": task.issue,
@@ -108,6 +127,11 @@ class DiscoveryTest(unittest.IsolatedAsyncioTestCase):
                                "result": asdict(result)}
                         self.assertEqual(row["issue_status"], expected)
                         self.assertEqual(row["task_check"]["passed"], i in {2, 3, 6})
+                        if i == 2:
+                            wrong = score(run_dir, task, {**asdict(result), "answer": "It is not Fern Creek Loop."})
+                            self.assertTrue(wrong["task_check"]["source_seen"])
+                            self.assertEqual(wrong["task_check"]["answer_status"], "contradicted")
+                            self.assertFalse(wrong["task_check"]["passed"])
                         if finding:
                             for claim in row["claims"]:
                                 self.assertTrue((run_dir / claim["after"]).is_file())
@@ -141,3 +165,48 @@ class DiscoveryTest(unittest.IsolatedAsyncioTestCase):
         self.assertIn("正常版参照截图", report)
         self.assertIn("待复核", report)
         self.assertIn("trial-4/report.html#action-", report)
+
+    async def check_idle_refresh(self, origin, output):
+        task = TASKS[0]
+        model = ScriptedVisitor(task, finding={
+            "kind": "missing_control", "target": "Saved navigation",
+            "observation": "The main navigation is missing Saved.",
+        })
+        page = None
+        refreshed = False
+
+        async def initialize(browser_page):
+            nonlocal page
+            page = browser_page
+            await seed_saved_hike(page, origin)
+
+        async def decide(request):
+            nonlocal refreshed
+            if refreshed:
+                return await model.decide(request)
+            await page.evaluate("() => history.replaceState(null, '', '?scenario=issues&updated=1')")
+            refreshed = True
+            return ModelReply(json.dumps({
+                "type": "act", "reason": "Inspect the page.", "expected_effect": "Open the link.",
+                "action": {"type": "click", "x": 300, "y": 200},
+            }))
+
+        class RefreshingVisitor:
+            async def decide(self, request):
+                return await decide(request)
+
+        inspection = WaymarkInspection(task)
+        run_dir = output / "idle-refresh"
+        result = await run_agent(
+            AgentConfig(target=origin + "/?scenario=issues", task=task.goal,
+                        assess_interactions=True, discover_issues=True),
+            RefreshingVisitor(), run_dir, inspect_action=inspection.inspect,
+            inspect_observation=inspection.inspect_observation, initialize_page=initialize,
+        )
+        self.assertEqual(result.steps, 0)
+        rescored = json.loads(check_output([executable, "-m", "tools.ux_discovery", "--rescore", str(run_dir)]))
+        self.assertEqual(rescored["issue_status"], "confirmed")
+        claim, = rescored["claims"]
+        self.assertEqual(claim["page"], "/")
+        self.assertTrue(claim["after"].startswith("screenshots/idle-"))
+        self.assertTrue((run_dir / claim["after"]).is_file())
