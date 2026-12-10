@@ -18,7 +18,8 @@ import httpx
 from playwright.async_api import Error as BrowserError, Page
 
 from agent.engine import AgentConfig, run_agent
-from browser.actions import MAX_STEPS, Action, Click
+from browser.actions import MAX_STEPS, Action, Click, Tap
+from browser.viewport import add_viewport_argument
 from logs.report import write_discovery_report, write_report
 from models.decision import DecisionAdapter
 from models.local import LocalProvider
@@ -128,7 +129,7 @@ class WaymarkInspection:
 
     async def inspect(self, page: Page, action: Action, before: dict | None) -> dict:
         if before is None:
-            hit = await page.evaluate(_HIT, [action.x, action.y]) if isinstance(action, Click) else None
+            hit = await page.evaluate(_HIT, [action.x, action.y]) if isinstance(action, (Click, Tap)) else None
             if hit and hit == {"W05": "parking", "W06": "seasonal"}.get(self.task.issue):
                 return {"hit": hit, "state": await page.evaluate(_SNAPSHOT)}
             return {}
@@ -404,7 +405,8 @@ async def run(args: argparse.Namespace, origin: str, output: Path, tasks: tuple[
     manifest = {
         "schema_version": 1, "protocol": "goal-only Waymark UX discovery", "model": args.model,
         "max_steps": args.steps, "max_output_tokens": args.max_output_tokens,
-        "run_timeout_seconds": args.run_timeout, "model_timeout_seconds": 45, "viewport": {"width": 1280, "height": 720},
+        "run_timeout_seconds": args.run_timeout, "model_timeout_seconds": 45, "device": args.device,
+        "viewport": args.viewport.model_dump(),
         "attention": "off", "cohorts": cohorts, "tasks": [asdict(task) for task in tasks],
         "personas": PERSONAS if args.compare_personas else {}, "generic_prompt": BASELINE,
         "planned_runs": len(tasks) * len(cohorts) * len(positions) * 2 * args.repeats, "runs": rows,
@@ -428,6 +430,7 @@ async def run(args: argparse.Namespace, origin: str, output: Path, tasks: tuple[
                                 row.update(await collect_trial(
                                     AgentConfig(target=target, task=task.goal, persona=PERSONAS.get(persona, BASELINE),
                                                 max_steps=args.steps, timeout_seconds=args.run_timeout,
+                                                device=args.device, viewport=args.viewport,
                                                 model_timeout_seconds=45, assess_interactions=True, discover_issues=True),
                                     model, path, task, max_output_tokens=args.max_output_tokens,
                                     initialize_page=partial(seed_saved_hike, origin=origin) if task.issue == "W01" else None,
@@ -451,6 +454,8 @@ def main() -> None:
     parser.add_argument("--steps", type=int, default=8)
     parser.add_argument("--max-output-tokens", type=int, default=1024)
     parser.add_argument("--run-timeout", type=float, default=105)
+    parser.add_argument("--device", choices=("desktop", "mobile"), default="desktop")
+    add_viewport_argument(parser)
     parser.add_argument("--model", default="qwen3-vl-8b-local")
     parser.add_argument("--base-url", default="http://127.0.0.1:8081/v1")
     parser.add_argument("--output", type=Path)

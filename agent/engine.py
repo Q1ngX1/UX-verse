@@ -75,8 +75,6 @@ class AgentConfig(BaseModel):
     def require_task_for_task_mode(self) -> "AgentConfig":
         if self.mode == "task" and self.task is None:
             raise ValueError("Task mode requires a task.")
-        if (self.assess_interactions or self.discover_issues) and self.device != "desktop":
-            raise ValueError("Interaction assessment currently requires a desktop run.")
         if self.investigation is not None and (
             self.device != "desktop" or origin(str(self.target)) != origin(str(self.investigation.target))
         ):
@@ -227,9 +225,10 @@ class _Run:
                             raise ValueError("The focus point must be inside the viewport.")
                     elif isinstance(decision, Act):
                         action = decision.action
-                        if (request.assess_interactions and request.steps_remaining and isinstance(action, Click)
+                        if (request.assess_interactions and request.steps_remaining and isinstance(action, (Click, Tap))
                                 and decision.expected_effect is None):
-                            raise ValueError("Before clicking, state the visible result you expect in expected_effect.")
+                            verb = "tapping" if isinstance(action, Tap) else "clicking"
+                            raise ValueError(f"Before {verb}, state the visible result you expect in expected_effect.")
                         width, height = request.observation.width, request.observation.height
                         if isinstance(action, PointerAction) and (action.x >= width or action.y >= height):
                             raise ValueError("Pointer coordinates must be inside the screenshot.")
@@ -436,7 +435,8 @@ class _Run:
                         added_wait_ms=added_wait_ms)
             self.steps += 1
             looks_since_action = 0
-            if self.config.assess_interactions and isinstance(decision.action, Click):
+            assess_activation = self.config.assess_interactions and isinstance(decision.action, (Click, Tap))
+            if assess_activation:
                 self.record("interaction_expected", action_id=action_id, decision_id=decision_id,
                             observation_id=page["observation_id"], expected_effect=decision.expected_effect)
             page = await worker.execute(
@@ -444,8 +444,8 @@ class _Run:
             )
             refreshed_after_idle = False
             effect = page.get("effect")
-            previous_click_id = (action_id if self.config.assess_interactions and isinstance(decision.action, Click)
-                                 and effect is not None and "rejected" not in effect else None)
+            previous_click_id = (action_id if assess_activation and effect is not None and "rejected" not in effect
+                                 else None)
             previous_click_screenshot = observation.screenshot_png if previous_click_id else None
             history.append(HistoryEntry(
                 decision.action,
