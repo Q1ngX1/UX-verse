@@ -98,6 +98,14 @@ class MobileFlatDecision(FlatDecision):
     dy: int = Field(ge=0, le=1000)
 
 
+class MobileInteractionFlatDecision(MobileFlatDecision, InteractionFlatDecision):
+    pass
+
+
+class MobileDiscoveryFlatDecision(MobileFlatDecision, DiscoveryFlatDecision):
+    pass
+
+
 FLAT_DECISIONS = {"desktop": FlatDecision, "mobile": MobileFlatDecision}
 
 
@@ -314,14 +322,15 @@ class DecisionAdapter:
             if request.attention_looks is None:
                 instructions += _FLAT_READING_POINT
             if request.assess_interactions:
-                instructions += " " + _INTERACTIONS
+                instructions += " " + (_INTERACTIONS.replace("click", "tap") if mobile else _INTERACTIONS)
             if request.discover_issues:
                 instructions += " " + _DISCOVERY
         else:
             if request.assess_interactions:
+                activation = "tap" if mobile else "click"
                 instructions += (
-                    "For a click provide expected_effect. After a click, compare it with the current image "
-                    "and give the previous click's outcome and observed effect in assessment. "
+                    f"For a {activation} provide expected_effect. After a {activation}, compare it with the current image "
+                    f"and give the previous {activation}'s outcome and observed effect in assessment. "
                 )
             if request.discover_issues:
                 instructions += (
@@ -337,9 +346,12 @@ class DecisionAdapter:
                 "Reading plain text requires no browser action. "
             ) + instructions
         schema_options = {}
-        flat = InteractionFlatDecision if request.assess_interactions else FLAT_DECISIONS[request.device]
         if request.discover_issues:
-            flat = DiscoveryFlatDecision
+            flat = MobileDiscoveryFlatDecision if mobile else DiscoveryFlatDecision
+        elif request.assess_interactions:
+            flat = MobileInteractionFlatDecision if mobile else InteractionFlatDecision
+        else:
+            flat = FLAT_DECISIONS[request.device]
         if self.flat_output and (request.discover_issues or request.assess_interactions or request.attention_looks == 0):
             schema = flat.model_json_schema()
             if request.attention_looks == 0:

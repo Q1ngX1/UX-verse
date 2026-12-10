@@ -89,15 +89,19 @@ function timeLabel(minutes) {
   return minutes < 60 ? `${minutes} min` : `${Math.floor(minutes / 60)} h${minutes % 60 ? ` ${minutes % 60} min` : ""}`;
 }
 
-function card(route, returnFilters = "") {
+function card(route, returnFilters = "", {showRouteAction = false} = {}) {
   const terrain = terrains[route.terrain];
   const image = `<img src="${terrain.image}" alt="${terrain.alt}" style="object-position:${route.position}" loading="lazy">`;
   const data = returnFilters ? {id: route.id, from: returnFilters} : {id: route.id};
-  const title = `<div class="card-title"><p class="eyebrow">${route.area}</p><h3>${route.name}</h3></div>`;
-  return `<article class="card">
-    ${issues ? image : ""}
-    <a class="card-link" href="${link("route.html", data)}" aria-label="${route.name}">${issues ? "" : image}${title}</a>
-    <span class="terrain-badge">${route.terrain}</span>
+  const area = showRouteAction ? `${route.area} · ${route.terrain}` : route.area;
+  const action = showRouteAction ? '<span class="card-action" aria-hidden="true">View route →</span>' : "";
+  const title = `<div class="card-title"><p class="eyebrow">${area}</p><h3>${route.name}</h3>${action}</div>`;
+  const linkedImage = issues ? "" : image;
+  return `<article class="card${showRouteAction ? " catalog-card" : ""}">
+    ${issues && !showRouteAction ? image : ""}
+    <a class="card-link" href="${link("route.html", data)}" aria-label="${route.name}">${showRouteAction ? title + linkedImage : linkedImage + title}</a>
+    ${issues && showRouteAction ? image : ""}
+    ${showRouteAction ? "" : `<span class="terrain-badge">${route.terrain}</span>`}
     <div class="card-body"><p>${route.teaser}</p><p class="stats"><span class="difficulty ${route.difficulty.toLowerCase()}">${route.difficulty}</span> · ${route.miles} mi · ${timeLabel(route.minutes)}</p><button type="button" class="compare-add" data-compare="${route.id}" aria-label="Compare ${route.name}" aria-pressed="false">Compare ${route.name}</button></div>
     ${saveButton(route)}
   </article>`;
@@ -136,20 +140,29 @@ function catalog() {
     <section class="wrap section"><h1>Find a route</h1><p class="lede">Search by name or area, or narrow the list by terrain and difficulty.</p>
       <form id="filters" class="filters">
         <label>Search routes<input name="q" type="search" placeholder="Search names, areas, or terrain"></label>
-        <label>Terrain<select name="terrain"><option value="">All terrain</option>${Object.keys(terrains).map(key => `<option>${key}</option>`).join("")}</select></label>
-        <label>Difficulty<select name="difficulty"><option value="">All difficulties</option><option>Easy</option><option>Moderate</option><option>Challenging</option></select></label>
-        <label>Sort by<select name="sort"><option value="featured">Featured</option><option value="shortest">Shortest distance</option><option value="longest">Longest distance</option></select></label>
-        <button type="button" id="clear-filters" class="button secondary">Clear filters</button>
+        <button type="button" id="catalog-filters-toggle" class="button secondary" aria-expanded="false" aria-controls="catalog-filter-options">Filters</button>
+        <div id="catalog-filter-options">
+          <label>Terrain<select name="terrain"><option value="">All terrain</option>${Object.keys(terrains).map(key => `<option>${key}</option>`).join("")}</select></label>
+          <label>Difficulty<select name="difficulty"><option value="">All difficulties</option><option>Easy</option><option>Moderate</option><option>Challenging</option></select></label>
+          <label>Sort by<select name="sort"><option value="featured">Featured</option><option value="shortest">Shortest distance</option><option value="longest">Longest distance</option></select></label>
+          <button type="button" id="clear-filters" class="button secondary">Clear filters</button>
+        </div>
       </form>
       <p id="result-count" class="stats" role="status"></p>
       <div id="results" class="grid"></div>
     </section>`;
 
   const form = document.querySelector("#filters");
+  const filterToggle = document.querySelector("#catalog-filters-toggle");
+  filterToggle.addEventListener("click", () => {
+    const expanded = filterToggle.getAttribute("aria-expanded") === "true";
+    filterToggle.setAttribute("aria-expanded", String(!expanded));
+  });
   function update(changeURL) {
     const {q, terrain, difficulty, sort} = form.elements;
     const value = q.value.trim();
-    const terms = value.toLowerCase().split(/\s+/);
+    const searchText = value.replace(/\p{P}+$/u, "").trimEnd() || value;
+    const terms = searchText.toLowerCase().split(/\s+/);
     const matches = routes.filter(route => {
       const searchable = `${route.name} ${route.area} ${route.terrain} ${route.teaser} ${route.description}`.toLowerCase();
       return (!terrain.value || route.terrain === terrain.value)
@@ -167,11 +180,13 @@ function catalog() {
     if (sort.value !== "featured") filters.set("sort", sort.value);
     if (form.elements.duration?.value) filters.set("duration", form.elements.duration.value);
     if (form.elements.facility?.value) filters.set("facility", form.elements.facility.value);
+    const filterCount = [...filters.keys()].filter(key => key !== "q").length;
+    filterToggle.textContent = filterCount ? `Filters (${filterCount})` : "Filters";
     if (document.querySelector('[data-view="map"][aria-pressed="true"]')) filters.set("view", "map");
     if (changeURL) history.replaceState(null, "", link("routes.html", filters));
     document.querySelector("#result-count").textContent = `${matches.length} ${matches.length === 1 ? "route" : "routes"}`;
     document.querySelector("#results").innerHTML = matches.length
-      ? matches.map(route => card(route, filters.toString())).join("")
+      ? matches.map(route => card(route, filters.toString(), {showRouteAction: true})).join("")
       : '<div class="empty"><h2>No matching routes</h2><p>Try a broader search or clear a filter.</p></div>';
     syncSaved();
     document.dispatchEvent(new CustomEvent("waymark:results", {detail: {matches, filters: filters.toString()}}));

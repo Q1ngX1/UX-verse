@@ -15,6 +15,8 @@ from agent.engine import AgentConfig, run_agent
 from agent.model import ModelReply
 from browser.viewport import Viewport
 from logs.report import write_discovery_report, write_report
+from models.contracts import Completion
+from models.decision import DecisionAdapter
 from tools.explorer_benchmark import MockHandler
 from tools.ux_discovery import TASKS, WaymarkInspection, aggregate, matches, score, seed_saved_hike, summarize
 
@@ -73,6 +75,7 @@ class DiscoveryTest(unittest.IsolatedAsyncioTestCase):
                 origin = f"http://127.0.0.1:{server.server_port}"
                 await self.check_discovery(origin, Path(tmp))
                 await self.check_idle_refresh(origin, Path(tmp))
+                await self.check_mobile_parking(origin, Path(tmp))
             finally:
                 server.shutdown()
                 thread.join()
@@ -165,6 +168,54 @@ class DiscoveryTest(unittest.IsolatedAsyncioTestCase):
         self.assertIn("正常版参照截图", report)
         self.assertIn("待复核", report)
         self.assertIn("trial-4/report.html#action-", report)
+
+    async def check_mobile_parking(self, origin, output):
+        task = TASKS[2]
+        viewport = Viewport(width=390, height=1200)
+        target = origin + "/route.html?id=fern-creek&scenario=issues"
+        async with async_playwright() as playwright:
+            browser = await playwright.chromium.launch()
+            try:
+                page = await browser.new_page(viewport=viewport.model_dump(), is_mobile=True, has_touch=True)
+                await page.goto(target)
+                box = await page.get_by_role("button", name="Parking & access").bounding_box()
+            finally:
+                await browser.close()
+
+        x = round((box["x"] + box["width"] / 2) * 1000 / (viewport.width - 1))
+        y = round((box["y"] + box["height"] / 2) * 1000 / (viewport.height - 1))
+
+        class MobileParkingProvider:
+            async def complete_json(self, model_id, *, instructions, prompt, media, response_schema):
+                operations = response_schema["properties"]["operation"]["enum"]
+                assert "tap" in operations and "click" not in operations
+                assert "Before a tap" in instructions
+                common = {"dx": 0, "dy": 0, "ms": 0, "text": "", "finding_kind": "none",
+                          "finding_target": "", "finding_observation": ""}
+                if len(media) == 1:
+                    reply = {"operation": "tap", "x": x, "y": y, "reason": "Open parking information.",
+                             "expected_effect": "See parking information.", "previous_outcome": "not_applicable",
+                             "previous_observation": ""}
+                else:
+                    assert len(media) == 2 and media[0] != media[1]
+                    reply = {"operation": "gave_up", "x": 0, "y": 0, "reason": "The parking tab opened gear.",
+                             "expected_effect": "", "previous_outcome": "unexpected_effect",
+                             "previous_observation": "It opened the What to bring panel."}
+                return Completion(json.dumps({**common, **reply}), model_id)
+
+        inspection = WaymarkInspection(task)
+        run_dir = output / "mobile-parking"
+        result = await run_agent(
+            AgentConfig(target=target, task=task.goal, viewport=viewport, device="mobile", max_steps=2,
+                        assess_interactions=True, discover_issues=True),
+            DecisionAdapter(MobileParkingProvider(), "scripted", flat_output=True), run_dir,
+            inspect_action=inspection.inspect, inspect_observation=inspection.inspect_observation,
+        )
+        evidence = score(run_dir, task, asdict(result))
+        self.assertEqual(result.status, "gave_up")
+        self.assertEqual(evidence["issue_status"], "confirmed")
+        self.assertEqual(evidence["history"][1]["action"]["type"], "tap")
+        self.assertFalse(evidence["task_check"]["source_seen"])
 
     async def check_idle_refresh(self, origin, output):
         task = TASKS[0]

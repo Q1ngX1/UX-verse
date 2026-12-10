@@ -200,6 +200,16 @@ class MockSiteTest(unittest.IsolatedAsyncioTestCase):
         await expect(page.get_by_role("button", name="Sending…")).to_be_disabled()
         await expect(page.locator("#feedback")).to_have_text("Thanks. Your demo message was received.")
 
+    async def test_catalog_search_handles_trailing_punctuation(self):
+        page = await self.browser.new_page(viewport={"width": 1280, "height": 720})
+        await page.goto(self.origin)
+        await page.get_by_label("Find a route").fill("Fern Creek Loop.")
+        await page.get_by_role("button", name="Search", exact=True).click()
+        await expect(page.get_by_label("Search routes")).to_have_value("Fern Creek Loop.")
+        await expect(page.locator("#result-count")).to_have_text("1 route", timeout=2000)
+        await page.get_by_role("link", name="Fern Creek Loop", exact=True).click()
+        await expect(page.get_by_role("heading", name="Fern Creek Loop", exact=True)).to_be_visible()
+
     async def test_seeded_desktop_issues(self):
         page = await self.browser.new_page()
         await page.goto(self.origin + "/?scenario=issues")
@@ -252,6 +262,25 @@ class MockSiteTest(unittest.IsolatedAsyncioTestCase):
                 return Boolean(target && target.closest('.mobile-callout'));
             }""")
             self.assertEqual(covered, bool(variant))
+
+    async def test_mobile_catalog_prioritizes_results_and_keeps_filters_available(self):
+        page = await self.browser.new_page(viewport={"width": 390, "height": 844}, has_touch=True, is_mobile=True)
+        await page.goto(self.origin + "/routes.html?q=Fern+Creek+Loop")
+        filters = page.get_by_role("button", name=re.compile(r"^Filters(?: \(\d+\))?$"))
+        difficulty = page.locator('#catalog-filter-options select[name="difficulty"]')
+        route = page.get_by_role("link", name="Fern Creek Loop", exact=True)
+        await expect(filters).to_have_attribute("aria-expanded", "false")
+        await expect(difficulty).to_be_hidden()
+        await expect(route.get_by_text("View route", exact=False)).to_be_in_viewport(ratio=1)
+        await filters.tap()
+        await expect(difficulty).to_be_visible()
+        await difficulty.select_option("Easy")
+        await expect(filters).to_have_text("Filters (1)")
+        await filters.tap()
+        await expect(difficulty).to_be_hidden()
+        await expect(difficulty).to_have_value("Easy")
+        await route.tap()
+        await expect(page.get_by_role("heading", name="Fern Creek Loop", exact=True)).to_be_visible()
 
     async def test_catalog_map_filters_and_comparison(self):
         page = await self.browser.new_page()
